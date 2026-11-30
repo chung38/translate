@@ -10,6 +10,7 @@ export function corsHeaders(env: Env, request: Request, methods = 'GET, POST, OP
     'Access-Control-Allow-Origin': !list.length ? '*' : (sameSite || list.includes(origin)) ? origin : list[0],
     'Access-Control-Allow-Methods': methods,
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Job-Id',
+    'Access-Control-Expose-Headers': 'Retry-After, X-Translate-Model',
     'Vary': 'Origin',
   };
 }
@@ -20,4 +21,5 @@ export function jsonFor(env: Env, request: Request, methods?: string) {
     new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extra } });
 }
 
-export const errorBody = (message: string) => ({ error: { message } });
+// code：給前端判斷要不要自動重試（DAILY_LIMIT 每日上限、BUSY 服務商忙線、PROVIDER_QUOTA 服務商額度用完…）
+export const errorBody = (message: string, code?: string) => ({ error: code ? { message, code } : { message } });

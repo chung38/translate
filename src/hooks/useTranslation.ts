@@ -9,6 +9,8 @@ type TranslationStatus = 'idle' | 'processing' | 'translating' | 'generating' | 
 
 const TRANSLATE_API_URL = '/api/translate';   // 後端：functions/api/translate.ts
 
+import { TranslateApiError, retryPlan } from '../utils/retryPlan';
+
 // 目前這份檔案的工作單（開始翻譯每份檔案時由 /api/jobs 發出，後端靠它確認已扣過額度）
 let currentJobId: string | null = null;
 export const setTranslationJob = (jobId: string | null) => { currentJobId = jobId; };
@@ -307,14 +309,17 @@ export const useTranslation = (
 
       if (!response.ok) {
         let errorMessage = `HTTP error! status: ${response.status}`;
+        let code: string | undefined;
         const errorText = await response.text();
         try {
           const errorData = JSON.parse(errorText);
           errorMessage = errorData.error?.message || errorMessage;
+          code = errorData.error?.code;
         } catch (e) {
           errorMessage = errorText || errorMessage;
         }
-        throw new Error(errorMessage);
+        const retryAfter = Number(response.headers.get('Retry-After'));
+        throw new TranslateApiError(errorMessage, response.status, code, Number.isFinite(retryAfter) ? retryAfter : undefined);
       }
 
       const responseText = await response.text();
@@ -460,8 +465,6 @@ export const useTranslation = (
 
       return normalizedTranslations;
     } catch (err: any) {
-      const isRateLimit = err?.message?.includes('429') || JSON.stringify(err).includes('429');
-      const isNetworkError = err?.message?.includes('Load failed') || err?.message?.includes('Failed to fetch') || err?.name === 'TypeError' || err?.message?.includes('NetworkError') || err?.name === 'AbortError';
       const isJsonError = err?.message?.includes('無法解析 API 回傳的 JSON 格式') || err?.message?.includes('API 回傳格式不正確') || err?.message?.includes('API 回傳筆數不一致') || err?.message?.includes('翻譯回傳筆數不一致') || err?.message?.includes('Invalid JSON from server');
       const isAuthError = err?.message?.includes('Authentication') || err?.message?.includes('API key') || err?.message?.includes('401') || err?.message?.includes('配置');
 
@@ -470,13 +473,12 @@ export const useTranslation = (
         return await splitAndTranslate(texts, targetLangs, industry, qualityRetryCount);
       }
 
-      if ((isRateLimit || isNetworkError || isJsonError) && retryCount < 10) {
-        const waitTime = isRateLimit
-          ? (Math.pow(2, retryCount) * 5000 + Math.random() * 2000)
-          : (3000 + Math.random() * 2000);
-
-        console.warn(`Translate API ${isRateLimit ? 'Rate limit' : isJsonError ? 'JSON Parse Error' : 'Network error'} hit. Waiting ${Math.round(waitTime / 1000)}s... (Attempt ${retryCount + 1})`);
-        await sleep(waitTime);
+      // 每日上限、服務商額度用完：直接讓使用者看到原因，不要白等
+      const plan = retryPlan(err, retryCount);
+      if (plan) {
+        if (isCancelledRef.current) throw new Error('Cancelled');
+        console.warn(`Translate API ${plan.reason}. Waiting ${Math.round(plan.waitMs / 1000)}s... (Attempt ${retryCount + 1})`);
+        await sleep(plan.waitMs);
         return translateBatch(texts, targetLangs, industry, retryCount + 1, qualityRetryCount);
       }
 

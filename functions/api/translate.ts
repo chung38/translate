@@ -14,7 +14,7 @@ import { authenticate } from '../_lib/auth';
 import { loadMe } from '../_lib/account';
 import { freeQuota, useJob } from '../_lib/credits';
 import { pruneUsage, takeDailySlot } from '../_lib/limits';
-import { callModel, pickProvider } from '../_lib/model';
+import { callModel, isQuotaExhausted, pickProvider } from '../_lib/model';
 import { buildTranslatePrompt, parseTranslateRequest } from '../_lib/prompt';
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
@@ -71,7 +71,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   if (!me.admin) {
     const slot = await takeDailySlot(env, user.uid);
     if (slot && !slot.ok) {
-      return json(errorBody(`今天的翻譯次數已達上限（每人每天 ${slot.limit} 次），明天 0 點會重新計算。`), 429);
+      return json(errorBody(`今天的翻譯次數已達上限（每人每天 ${slot.limit} 次），明天 0 點會重新計算。`, 'DAILY_LIMIT'), 429);
     }
     if (slot && Math.random() < 0.01) context.waitUntil(pruneUsage(env.DB));
   }
@@ -88,9 +88,23 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       console.error('OpenAI 金鑰被拒絕：', text.slice(0, 300));
       return json(errorBody('翻譯服務拒絕了金鑰，請檢查 Cloudflare 上的 OPENAI_API_KEY 是否正確、OpenAI 帳戶是否還有餘額。'), 502);
     }
-    let errorData: unknown;
+    let errorData: any;
     try { errorData = JSON.parse(text); }
     catch { errorData = errorBody(`翻譯服務錯誤（${upstream.status}）`); }
+
+    // OpenAI 帳戶額度用完：重試也沒用，告訴使用者稍後再來，並留紀錄給管理員
+    if (isQuotaExhausted(errorData)) {
+      console.error('OpenAI 帳戶額度用完（insufficient_quota），請儲值或調高用量上限');
+      return json(errorBody('翻譯服務暫時無法使用，我們正在處理，請稍後再試。', 'PROVIDER_QUOTA'), 503);
+    }
+    // 使用的人多、服務商忙線：回 429＋Retry-After，瀏覽器照時間自動排隊重試
+    if (upstream.status === 429) {
+      const retryAfter = upstream.headers.get('Retry-After');
+      return json(errorBody('目前使用的人比較多，正在排隊重試…', 'BUSY'), 429, retryAfter ? { 'Retry-After': retryAfter } : {});
+    }
+    if (upstream.status >= 500) {
+      return json(errorBody(`翻譯服務暫時忙碌（${upstream.status}），正在重試…`, 'UPSTREAM'), 502);
+    }
     return new Response(JSON.stringify(errorData), { status: upstream.status, headers });
   } catch (err: any) {
     return json(errorBody(err?.message || '翻譯請求失敗，請稍後重試。'), 500);

@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fakeD1 } from './fake-d1';
 import { getProfile as getAccount } from '../functions/_lib/profile';
 import { pruneUsage, taipeiDay, takeDailySlot } from '../functions/_lib/limits';
-import { adjustForError, callModel, pickProvider } from '../functions/_lib/model';
+import { adjustForError, callModel, isQuotaExhausted, pickProvider, retryAfterMs } from '../functions/_lib/model';
+import { TranslateApiError, retryPlan } from '../src/utils/retryPlan';
 
 describe('taipeiDay', () => {
   it('用台灣時間換日', () => {
@@ -143,5 +144,66 @@ describe('翻譯模型', () => {
     const res = await callModel(pickProvider({ OPENAI_API_KEY: 'bad' })!, 'x');
     expect(res.status).toBe(401);
     expect(f).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('很多人同時用：忙線重試', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const p = () => pickProvider({ OPENAI_API_KEY: 'sk', OPENAI_MODEL: `busy-${Math.random()}` })!;
+
+  it('讀出服務商要我們等多久', () => {
+    expect(retryAfterMs(new Headers({ 'retry-after-ms': '250' }), null)).toBe(250);
+    expect(retryAfterMs(new Headers({ 'retry-after': '3' }), null)).toBe(3000);
+    expect(retryAfterMs(new Headers(), { error: { message: 'Rate limit reached ... Please try again in 1.5s.' } })).toBe(1500);
+    expect(retryAfterMs(new Headers(), { error: { message: 'Please try again in 20ms.' } })).toBe(20);
+    expect(retryAfterMs(new Headers(), { error: { message: 'nope' } })).toBeNull();
+    expect(isQuotaExhausted({ error: { code: 'insufficient_quota' } })).toBe(true);
+    expect(isQuotaExhausted({ error: { code: 'rate_limit_exceeded' } })).toBe(false);
+  });
+
+  it('短暫忙線（要等不到 5 秒）在後端直接重試', async () => {
+    let n = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => (++n === 1
+      ? Response.json({ error: { message: 'Rate limit reached' } }, { status: 429, headers: { 'retry-after-ms': '10' } })
+      : Response.json({ choices: [{ message: { content: '{}' } }] }))));
+    const res = await callModel(p(), 'x');
+    expect(res.ok).toBe(true);
+    expect(n).toBe(2);
+  });
+
+  it('要等很久的忙線直接回給瀏覽器，帶著 Retry-After', async () => {
+    const f = vi.fn(async () => Response.json({ error: { message: 'Rate limit reached' } }, { status: 429, headers: { 'retry-after': '20' } }));
+    vi.stubGlobal('fetch', f);
+    const res = await callModel(p(), 'x');
+    expect(res.status).toBe(429);
+    expect(res.headers.get('Retry-After')).toBe('20');
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('服務商額度用完不重試', async () => {
+    const f = vi.fn(async () => Response.json({ error: { code: 'insufficient_quota', type: 'insufficient_quota', message: 'You exceeded your current quota' } }, { status: 429 }));
+    vi.stubGlobal('fetch', f);
+    const res = await callModel(p(), 'x');
+    expect(res.status).toBe(429);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('瀏覽器：忙線照時間排隊，每日上限、額度用完不白等', () => {
+    const busy = new TranslateApiError('目前使用的人比較多', 429, 'BUSY', 7);
+    expect(retryPlan(busy, 0)!.waitMs).toBeGreaterThanOrEqual(7000);
+    expect(retryPlan(busy, 0)!.waitMs).toBeLessThan(8600);
+
+    const noHint = new TranslateApiError('Rate limit reached', 429);   // OpenAI 原文訊息沒有「429」三個字也要認得
+    const waits = [0, 1, 2, 3, 4, 5].map(i => retryPlan(noHint, i)!.waitMs);
+    expect(waits[0]).toBeGreaterThanOrEqual(3000);
+    expect(waits[1]).toBeGreaterThanOrEqual(6000);
+    for (const w of waits) expect(w).toBeLessThanOrEqual(61_500);   // 每次最多等 1 分鐘
+    expect(retryPlan(noHint, 8)).toBeNull();                         // 不會無限等下去
+
+    expect(retryPlan(new TranslateApiError('今天的翻譯次數已達上限', 429, 'DAILY_LIMIT'), 0)).toBeNull();
+    expect(retryPlan(new TranslateApiError('翻譯服務暫時無法使用', 503, 'PROVIDER_QUOTA'), 0)).toBeNull();
+    expect(retryPlan(new TranslateApiError('請先登入', 401), 0)).toBeNull();
+    expect(retryPlan(new TranslateApiError('翻譯服務暫時忙碌', 502, 'UPSTREAM'), 0)).not.toBeNull();
+    expect(retryPlan(new TypeError('Failed to fetch'), 0)!.waitMs).toBeGreaterThanOrEqual(3000);
   });
 });

@@ -50,6 +50,24 @@ export function adjustForError(options: Record<string, unknown>, status: number,
   return next;
 }
 
+/**
+ * 服務商要我們等多久再試（毫秒）：看 retry-after-ms／retry-after 標頭，
+ * 沒有的話從錯誤訊息裡的「try again in 1.5s／in 20ms」找。找不到回 null。
+ */
+export function retryAfterMs(headers: Headers, body: any): number | null {
+  const ms = Number(headers.get('retry-after-ms'));
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  const sec = Number(headers.get('retry-after'));
+  if (Number.isFinite(sec) && sec > 0) return sec * 1000;
+  const m = /try again in ([\d.]+)\s*(ms|s)\b/i.exec(String(body?.error?.message ?? ''));
+  if (m) return Number(m[1]) * (m[2].toLowerCase() === 'ms' ? 1 : 1000);
+  return null;
+}
+
+/** 服務商帳戶沒錢了（429 但 type／code 是 insufficient_quota）：重試也沒用 */
+export const isQuotaExhausted = (body: any) =>
+  body?.error?.code === 'insufficient_quota' || body?.error?.type === 'insufficient_quota';
+
 export async function callModel(provider: Provider, prompt: string): Promise<Response> {
   let options = learned.get(provider.model) ?? provider.options;
   let adjustments = 0;
@@ -95,13 +113,18 @@ export async function callModel(provider: Provider, prompt: string): Promise<Res
       continue;
     }
 
-    if ((response.status === 429 || response.status >= 500) && --retries > 0) {
-      await new Promise(r => setTimeout(r, delay));
+    // 忙線（429）或服務商出錯（5xx）：在後端先短暫等一下再試；
+    // 要等很久（超過 5 秒）就直接回給瀏覽器，由瀏覽器照時間排隊，不要卡住這個請求
+    const wait = retryAfterMs(response.headers, body);
+    if ((response.status === 429 || response.status >= 500) && !isQuotaExhausted(body) && --retries > 0 && (wait ?? 0) <= 5000) {
+      await new Promise(r => setTimeout(r, Math.max(delay, wait ?? 0)));
       delay *= 2;
       continue;
     }
 
-    return new Response(text, { status: response.status, headers: { 'Content-Type': 'application/json' } });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (wait) headers['Retry-After'] = String(Math.max(1, Math.ceil(wait / 1000)));
+    return new Response(text, { status: response.status, headers });
   }
 }
 
