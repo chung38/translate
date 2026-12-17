@@ -9,6 +9,7 @@ import {
   hasNoTranslatableText,
   mergeVerticalLabelCells,
   sanitizeOutputText,
+  excelCellScopes,
 } from '../documentProcessors';
 
 // 這幾組測試專門守著前面實際出過問題的地方。
@@ -188,5 +189,45 @@ describe('sanitizeOutputText', () => {
     const kept = sanitizeOutputText(text, '越南文', new Set([1]));
     expect(kept).toContain('[f1]');
     expect(kept).not.toContain('[f3]');
+  });
+});
+
+describe('excelCellScopes — Excel 以單一儲存格判斷，不再整列一起跳過', () => {
+  // 堆高機作業檢點紀錄表（泰文）：同一列的「檢查方法」是中泰雙語，
+  // 以前整列串起來判斷 → 同列純中文的「檢查項目」「檢點結果」24 格全部漏翻
+  const row = [
+    { row: 6, col: 2, text: '腳煞車及手煞車之制動裝置功能正常' },
+    { row: 6, col: 3, text: '[f0]動作測試\n[/f0][f1]การทดสอบการทำงาน[/f1]' },
+    { row: 6, col: 4, text: '動作測試' },
+  ];
+  const needs = (cells: typeof row, r: number, c: number, lang = '泰文') => {
+    const own = cells.find(x => x.row === r && x.col === c)!.text;
+    return stillNeedsLanguage(own, excelCellScopes(cells).get(`${r}:${c}`)!, lang);
+  };
+
+  it('隔壁是中泰雙語格，純中文格照樣要翻', () => {
+    expect(needs(row, 6, 2)).toBe(true);
+    expect(needs(row, 6, 4)).toBe(true);
+  });
+
+  it('本身已經有泰文的格子不重翻', () => {
+    expect(needs(row, 6, 3)).toBe(false);
+  });
+
+  it('雙語表單：隔壁整格是目標語言（沒有中文）才算現成譯文', () => {
+    const pair = [
+      { row: 1, col: 1, text: '目視' },
+      { row: 1, col: 2, text: 'การมองเห็นด้วยตาเปล่า' },
+    ];
+    expect(needs(pair, 1, 1)).toBe(false);
+  });
+
+  it('隔壁是數字或代碼，不能讓中文格被跳過', () => {
+    const cells = [
+      { row: 2, col: 1, text: '1' },
+      { row: 2, col: 2, text: '目視' },
+      { row: 2, col: 3, text: 'SH-213' },
+    ];
+    expect(needs(cells, 2, 2)).toBe(true);
   });
 });

@@ -173,6 +173,35 @@ export const stillNeedsLanguage = (ownText: string, scopes: string[], lang: stri
   );
 };
 
+// Excel：每一格各自判斷要不要翻。
+// 以前把「整列」串起來判斷，同一列只要有一格中泰雙語（例：檢查方法「目視 + การมองเห็น…」），
+// 同列純中文的格子（檢查項目、檢點結果）就整列被當成「已經有泰文」而全部漏翻。
+// 現在只看這一格自己；左右緊鄰的格子只有在「整格完全沒有中文」時，
+// 才算是這一格的現成譯文（雙語表單常見 A 欄中文、B 欄越南文）。
+export const excelCellScopes = (
+  cells: { row: number; col: number; text: string }[]
+): Map<string, string[]> => {
+  const byRow = new Map<number, { col: number; text: string }[]>();
+  for (const c of cells) {
+    if (!byRow.has(c.row)) byRow.set(c.row, []);
+    (byRow.get(c.row) as { col: number; text: string }[]).push({ col: c.col, text: c.text });
+  }
+  const out = new Map<string, string[]>();
+  for (const [row, list] of byRow) {
+    const sorted = [...list].sort((a, b) => a.col - b.col);
+    sorted.forEach((cell, i) => {
+      const scopes = [cell.text];
+      for (const nb of [sorted[i - 1], sorted[i + 1]]) {
+        if (!nb) continue;
+        const plain = stripTags(nb.text || '');
+        if (countScripts(plain).han === 0 && !hasNoTranslatableText(plain)) scopes.push(nb.text);
+      }
+      out.set(`${row}:${cell.col}`, scopes);
+    });
+  }
+  return out;
+};
+
 // 這一項還缺哪些語言
 export const neededLanguages = (text: string, targetLanguages: string[]) =>
   targetLanguages.filter(lang => !alreadyHasLanguage(text, lang));
@@ -1704,12 +1733,13 @@ export const processExcel = async (
     updateProgress(10 + (processedWorksheets / totalWorksheets) * 20, 'translating');
 
     // 已經含有目標語言的儲存格不會送 API，結果以 儲存格座標 對應而非陣列位置
-    // 判斷範圍取「同一列」——雙語表格常見 A 欄中文、B 欄越南文
-    const rowText = new Map<number, string>();
-    textsToTranslate.forEach(t => rowText.set(t.row, (rowText.get(t.row) || '') + '\n' + stripTags(t.text)));
+    // 以「這一格」為準；左右緊鄰、整格沒有中文的格子才算它的譯文（見 excelCellScopes）
+    const cellScopes = excelCellScopes(textsToTranslate);
+    const scopesOf = (t: { row: number; col: number; text: string }) =>
+      cellScopes.get(`${t.row}:${t.col}`) || [t.text];
 
     const translationsById = await translateItemsByLanguage(
-      textsToTranslate.map(t => ({ id: `${t.row}:${t.col}`, text: t.text, scopeText: rowText.get(t.row) })),
+      textsToTranslate.map(t => ({ id: `${t.row}:${t.col}`, text: t.text, scopeTexts: scopesOf(t) })),
       targetLanguages, industry, translateBatch, isCancelledRef,
       (done, total) => {
         const sheetProgress = (done / total) * (60 / totalWorksheets);
@@ -1725,7 +1755,7 @@ export const processExcel = async (
       // 原文本來就已經是該語言的，直接不列入，後面就不會附加
       const translations: Record<string, string> = {};
       targetLanguages.forEach(lang => {
-        if (!alreadyHasLanguage(rowText.get(item.row) || item.text, lang)) {
+        if (stillNeedsLanguage(item.text, scopesOf(item), lang)) {
           translations[lang] = raw[lang] || '(翻譯失敗)';
         }
       });
