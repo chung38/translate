@@ -41,7 +41,7 @@ import { useTranslation, setTranslationJob } from './hooks/useTranslation';
 import { api, errorMessage, type Credit } from './utils/api';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
 import { processDocx, processExcel, processPdf, processPptx } from './utils/documentProcessors';
-import type { PptxLayoutMode, PdfLayoutMode } from './utils/documentProcessors';
+import type { PptxLayoutMode, PdfLayoutMode, ContentMode } from './utils/documentProcessors';
 import { 
   auth, 
   db, 
@@ -197,6 +197,8 @@ export default function App() {
   const [pptxLayoutMode, setPptxLayoutMode] = useState<PptxLayoutMode>('append');
   // PDF 版面模式：compare = 原文／譯文對照條列；duplicate-page = 一頁原檔、一頁翻譯
   const [pdfLayoutMode, setPdfLayoutMode] = useState<PdfLayoutMode>('duplicate-page');
+  // Word / Excel 輸出內容：bilingual = 原文＋譯文；translation-only = 只留譯文
+  const [contentMode, setContentMode] = useState<ContentMode>('bilingual');
   const [industry, setIndustry] = useState('');
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
   const [uploadStatus, setUploadStatus] = useState<Record<string, 'uploading' | 'success' | 'error'>>({});
@@ -765,10 +767,10 @@ export default function App() {
           let results: { blob: Blob, name: string }[] = [];
           switch (extension) {
             case 'docx':
-              results = await processDocx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode);
+              results = await processDocx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode);
               break;
             case 'xlsx':
-              results = await processExcel(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode);
+              results = await processExcel(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode);
               break;
             case 'pdf':
               results = await processPdf(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pdfLayoutMode);
@@ -1239,8 +1241,16 @@ export default function App() {
                 <div><b>{files.length}</b><span>份文件</span></div>
                 <div><b>{selectedLanguages.length}</b><span>種語言</span></div>
               </div>
-              {(files.some(f => f.name.toLowerCase().endsWith('.pptx')) || files.some(f => f.name.toLowerCase().endsWith('.pdf'))) && (
+              {(files.some(f => /\.(docx|xlsx)$/i.test(f.name)) || files.some(f => f.name.toLowerCase().endsWith('.pptx')) || files.some(f => f.name.toLowerCase().endsWith('.pdf'))) && (
                 <div className="tcard__opts">
+              {files.some(f => /\.(docx|xlsx)$/i.test(f.name)) && (
+                <OptionRow compact n="05" label="Word / Excel 內容" hint="只影響 Word、Excel" value={contentMode} onChange={v => setContentMode(v as ContentMode)}
+                  options={[
+                    { value: 'bilingual', title: '原文＋譯文', desc: '譯文接在原文下方，方便對照。' },
+                    { value: 'translation-only', title: '只留譯文', desc: '原文換成譯文，格式和版面照舊。原本就是目標語言的內容保持不動。' },
+                  ]} />
+              )}
+
               {files.some(f => f.name.toLowerCase().endsWith('.pptx')) && (
                 <OptionRow compact n="05" label="簡報版面" hint="只影響 PowerPoint" value={pptxLayoutMode} onChange={v => setPptxLayoutMode(v as any)}
                   options={[

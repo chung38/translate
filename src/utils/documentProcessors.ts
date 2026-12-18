@@ -867,6 +867,14 @@ const forceLeftAlignInPPr = (pBlock: string): string => {
   return pBlock;
 };
 
+// 只留譯文用：置中、靠右這些對齊照舊，只有兩端對齊／分散對齊改成靠左
+// （拼音文字套分散對齊會一個字母一個字母拉開；多語言用換行隔開時兩端對齊也會把行拉開）
+export const relaxJustifyInPPr = (pBlock: string): string =>
+  pBlock.replace(
+    /(<w:pPr\b[^>]*>(?:(?!<\/w:pPr>)[\s\S])*?)<w:jc\b[^>]*w:val="(?:both|distribute|thaiDistribute|lowKashida|mediumKashida|highKashida)"[^>]*\/?>/,
+    (_m, before) => before + '<w:jc w:val="left"/>'
+  );
+
 // ─── XML 合法字元過濾 ──────────────────────────────────────────────────────
 // XML 1.0 只允許 #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]。
 // 翻譯 API 偶爾會回傳控制字元（\u000B、\u0001…）或截斷造成的落單代理對，
@@ -1052,6 +1060,44 @@ function runsToTaggedText(runs: DocxRun[]): string {
   }
   return tagged;
 }
+
+
+// ─── 輸出內容：原文＋譯文，或只留譯文 ────────────────────────────────
+// bilingual        = 譯文接在原文下方（原本的做法）
+// translation-only = 原文換成譯文，格式、版面、圖片都不動；
+//                    原本就已經是目標語言、或翻不出東西的段落／儲存格保持原樣
+export type ContentMode = 'bilingual' | 'translation-only';
+
+// 這些 run 不是單純的文字：圖片、文字方塊、欄位碼、註腳、分頁符號……
+// 只留譯文時只拿掉它們裡面的文字，run 本身要留著
+const DOCX_KEEP_RUN = /<w:drawing\b|<w:pict\b|<w:object\b|<mc:AlternateContent\b|<w:fldChar\b|<w:instrText\b|<w:footnoteReference\b|<w:endnoteReference\b|<w:commentReference\b|<w:sym\b|<w:ruby\b|<w:br\b[^>]*w:type="(?:page|column)"/;
+const DOCX_TEXT_RUN = /<w:t\b|<w:br\b|<w:tab\b|<w:cr\b/;
+
+/**
+ * 只留譯文用：把段落裡原文的文字 run 拿掉，譯文放在第一段原文的位置。
+ * 段落屬性、書籤、超連結、圖片這些都留著。段落裡沒有可拿掉的文字 run 時，
+ * 譯文接在段落最後（跟雙語模式一樣的位置）。
+ */
+export const replaceDocxParagraphText = (pBlock: string, translatedRuns: string): string => {
+  const SLOT = '\u0000DOCX_SLOT\u0000';
+  let placed = false;
+  let out = pBlock.replace(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g, run => {
+    if (DOCX_KEEP_RUN.test(run)) {
+      return run
+        .replace(/<w:t\b[^>]*\/>/g, '')
+        .replace(/<w:t\b[^>]*>[\s\S]*?<\/w:t>/g, '');
+    }
+    if (!DOCX_TEXT_RUN.test(run)) return run;
+    if (placed) return '';
+    placed = true;
+    return SLOT;
+  });
+  if (placed) return out.replace(SLOT, () => translatedRuns);
+  const closeTag = '</w:p>';
+  const insertPos = out.lastIndexOf(closeTag);
+  if (insertPos === -1) return out;
+  return out.slice(0, insertPos) + translatedRuns + out.slice(insertPos);
+};
 
 
 // ─── DOCX 表格：太窄的欄位自動加寬 ──────────────────────────────────────
@@ -1288,9 +1334,12 @@ export const processDocx = async (
   translateBatch: (texts: string[], targetLangs: string[], industry: string) => Promise<Record<string, string>[]>,
   updateProgress: (p: number, status?: TranslationStatus) => void,
   isCancelledRef: React.MutableRefObject<boolean>,
-  outputMode: 'combined' | 'separate' = 'combined'
+  outputMode: 'combined' | 'separate' = 'combined',
+  // 輸出內容：原文＋譯文（預設），或只留譯文
+  contentMode: ContentMode = 'bilingual'
 ) => {
   updateProgress(10, 'processing');
+  const translationOnly = contentMode === 'translation-only';
   
   const JSZip = (await import('jszip')).default;
   const zip = new JSZip();
@@ -1439,7 +1488,9 @@ export const processDocx = async (
             }
           }
 
-          let appendedRuns = '';
+          // 每個語言一組譯文 run；雙語模式每組前面換行接在原文後，
+          // 只留譯文時各組之間換行、整組取代原文
+          const langRunGroups: string[] = [];
           const currentScopes = docxScopeTexts(textsToTranslate.indexOf(currentItem));
           langs.forEach(lang => {
             // 本段或緊接的下一段已有該語言 → 不重複附加
@@ -1453,9 +1504,7 @@ export const processDocx = async (
             const translatedText = sanitizeOutputText(rawTranslatedText, lang, layoutSpaceTagIds);
             if (isEchoTranslation(currentItem.text, translatedText)) return;
             
-            // 換行分隔
-            appendedRuns += `<w:r><w:br/></w:r>`;
-            
+            let appendedRuns = '';
             const isNarrowCell = /data-narrow="1"/.test(pBlock);
             const fitRPr = (r: string) => (isNarrowCell ? shrinkDocxRPrFontSize(r) : r);
             const defaultRPr = fitRPr(adjustXmlRPrForLanguage(longestRun.rPr, lang, 'docx'));
@@ -1515,25 +1564,38 @@ export const processDocx = async (
                 appendedRuns += `<w:r>${defaultRPr}<w:t xml:space="preserve">${escapeXml(remainingText)}</w:t></w:r>`;
               }
             }
+            if (appendedRuns) langRunGroups.push(appendedRuns);
           });
+
+          const lineBreak = `<w:r><w:br/></w:r>`;
+          const appendedRuns = translationOnly
+            ? langRunGroups.join(lineBreak)
+            : langRunGroups.map(runs => lineBreak + runs).join('');
           
           // 移除 data-mid 屬性，並強制段落左對齊（避免兩端對齊造成翻譯文字字間距過大）
+          // 只留譯文時置中、靠右照舊，只把兩端／分散對齊改成靠左；沒有譯文的段落完全不動
           let cleanedPBlock = pBlock.replace(/ data-mid="[^"]+"/, '');
-          cleanedPBlock = forceLeftAlignInPPr(cleanedPBlock);
+          if (!translationOnly) cleanedPBlock = forceLeftAlignInPPr(cleanedPBlock);
+          else if (appendedRuns) cleanedPBlock = relaxJustifyInPPr(cleanedPBlock);
           // 標記這一段真的有附上譯文，後面才知道哪些窄欄需要加寬
           if (appendedRuns) {
             cleanedPBlock = cleanedPBlock.replace(/^(<w:p\b)/, '$1 data-tr="1"');
           }
           
+          // 只留譯文：原文的文字 run 換成譯文（沒有譯文的段落保持原樣）
+          if (translationOnly && appendedRuns) {
+            return replaceDocxParagraphText(cleanedPBlock, appendedRuns);
+          }
+
           const closeTag = '</w:p>';
           const insertPos = cleanedPBlock.lastIndexOf(closeTag);
           if (insertPos === -1) return cleanedPBlock;
           return cleanedPBlock.slice(0, insertPos) + appendedRuns + closeTag;
         }
         
-        // 沒有翻譯結果的段落：同樣移除 data-mid 並強制左對齊
+        // 沒有翻譯結果的段落：同樣移除 data-mid 並強制左對齊（只留譯文時不動）
         let cleanedPBlock = pBlock.replace(/ data-mid="[^"]+"/, '');
-        cleanedPBlock = forceLeftAlignInPPr(cleanedPBlock);
+        if (!translationOnly) cleanedPBlock = forceLeftAlignInPPr(cleanedPBlock);
         return cleanedPBlock;
       });
 
@@ -1621,9 +1683,12 @@ export const processExcel = async (
   translateBatch: (texts: string[], targetLangs: string[], industry: string) => Promise<Record<string, string>[]>,
   updateProgress: (p: number, status?: TranslationStatus) => void,
   isCancelledRef: React.MutableRefObject<boolean>,
-  outputMode: 'combined' | 'separate' = 'combined'
+  outputMode: 'combined' | 'separate' = 'combined',
+  // 輸出內容：原文＋譯文（預設），或只留譯文
+  contentMode: ContentMode = 'bilingual'
 ) => {
   updateProgress(10, 'processing');
+  const translationOnly = contentMode === 'translation-only';
   const ExcelJS = (await import('exceljs')).default;
   const JSZip = (await import('jszip')).default;
   const originalBuffer = await file.arrayBuffer();
@@ -1822,6 +1887,8 @@ export const processExcel = async (
               newRichText.push({ text: String(cell.value), font: defaultFont });
             }
 
+            // 只留譯文：原文不放進去，直接從譯文開始
+            if (translationOnly) newRichText.length = 0;
             originalRunCount = newRichText.length;
 
             langs.forEach(lang => {
@@ -1836,9 +1903,11 @@ export const processExcel = async (
               };
 
               const hasMergedRichText = !!(translationItem.mergedRichText && translationItem.mergedRichText.length > 0);
+              // 前面已經有字（原文或前一個語言的譯文）才需要換行
+              const needsBreak = newRichText.length > 0;
 
               if (hasMergedRichText && translationItem.original.includes('[f0]')) {
-                newRichText.push({ text: '\n', font: adjustedDefaultFont });
+                if (needsBreak) newRichText.push({ text: '\n', font: adjustedDefaultFont });
                 
                 const fRegex = /\[f(\d+)\]([\s\S]*?)\[\/f\1\]/g;
                 let match;
@@ -1882,22 +1951,29 @@ export const processExcel = async (
                   }
                 }
               } else {
-                pushTranslated('\n' + stripTags(translatedText), adjustedDefaultFont);
+                pushTranslated((needsBreak ? '\n' : '') + stripTags(translatedText), adjustedDefaultFont);
               }
             });
-            
-            const cleanedRichText = newRichText.map(rt => {
-              if (rt.font === undefined) {
-                return { text: rt.text };
-              }
-              return rt;
-            });
-            cell.value = { richText: cleanedRichText };
 
-            if (!translatedCells[worksheet.name]) translatedCells[worksheet.name] = new Set();
-            translatedCells[worksheet.name].add(cell.address);
-            if (!translatedFrom[worksheet.name]) translatedFrom[worksheet.name] = new Map();
-            translatedFrom[worksheet.name].set(cell.address, originalRunCount);
+            // 只留譯文但這一格沒有任何譯文（本來就是目標語言、或翻出來跟原文一樣）→ 內容原樣保留
+            if (!(translationOnly && newRichText.length === 0)) {
+              const cleanedRichText = newRichText.map(rt => {
+                if (rt.font === undefined) {
+                  return { text: rt.text };
+                }
+                return rt;
+              });
+              cell.value = { richText: cleanedRichText };
+
+              if (!translatedCells[worksheet.name]) translatedCells[worksheet.name] = new Set();
+              translatedCells[worksheet.name].add(cell.address);
+              // 只留譯文時整格都是譯文，撐表格時把譯文當成「這一格原本的字」來看
+              // （原本往右延伸顯示的照樣往右延伸、一行放得下的就不換行）
+              if (!translationOnly) {
+                if (!translatedFrom[worksheet.name]) translatedFrom[worksheet.name] = new Map();
+                translatedFrom[worksheet.name].set(cell.address, originalRunCount);
+              }
+            }
           }
           // 每一格用自己的樣式物件（exceljs 讓同格式的格子共用樣式，不先分開的話改一格會動到別格）
           setCellAlignment(cell, { wrapText: true });
