@@ -9,8 +9,8 @@
 // 計費單位：一份上傳的檔案算 1 份，不管選幾種語言、輸出成一個或多個檔案。
 
 export const DEFAULT_FREE_QUOTA = 2;
-export const JOB_MAX_CALLS = 1500;
-export const JOB_MAX_CHARS = 1_500_000;   // 約 250 頁的文件翻 3 種語言（含失敗重送）
+export const JOB_MAX_CALLS = 3000;   // 開了「翻完再校對」每批會多一次呼叫，所以是原本 1500 的兩倍
+export const JOB_MAX_CHARS = 3_000_000;   // 約 250 頁的文件翻 3 種語言（含失敗重送）再校對一次；校對只算原文字數
 export const JOB_TTL_MS = 12 * 3600_000;
 
 export interface Credit { uid: string; email: string | null; quota: number; used: number; updated_at?: string }

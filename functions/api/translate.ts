@@ -8,14 +8,17 @@
 //      沒接 D1 時退回舊方式：比對 Firestore 的額度與翻譯紀錄筆數
 //   4. 每人每日次數上限（管理員不限）
 // 共用的程式在 functions/_lib/。
+//
+// mode: 'review' 是第二輪校對：瀏覽器送「原文＋譯文」，模型只回需要修正的那幾筆。
+// 檢查步驟、額度與次數上限都跟翻譯一樣（校對也算一次）。
 import type { Env } from '../_lib/env';
 import { jsonFor, errorBody, corsHeaders } from '../_lib/http';
 import { authenticate } from '../_lib/auth';
 import { loadMe } from '../_lib/account';
 import { freeQuota, useJob } from '../_lib/credits';
 import { pruneUsage, takeDailySlot } from '../_lib/limits';
-import { callModel, isQuotaExhausted, pickProvider } from '../_lib/model';
-import { buildTranslatePrompt, parseTranslateRequest } from '../_lib/prompt';
+import { callModel, isQuotaExhausted, pickProvider, REVIEW_SYSTEM_PROMPT } from '../_lib/model';
+import { buildReviewPrompt, buildTranslatePrompt, parseReviewRequest, parseTranslateRequest } from '../_lib/prompt';
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
@@ -33,20 +36,33 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   const me = await loadMe(env, user, idToken);
   if (me.pendingDeletion) return json(errorBody('此帳號已停用。'), 403);
 
-  const provider = pickProvider(env);
+  // 瀏覽器只送要翻的句子（或要校對的原文＋譯文）、目標語言、產業別；指令在後端組（functions/_lib/prompt.ts）
+  let body: any;
+  try {
+    body = await request.json();
+  } catch {
+    return json(errorBody('無效的請求內容'), 400);
+  }
+  const isReview = body?.mode === 'review';
+
+  const provider = pickProvider(env, isReview);
   if (!provider) {
     return json(errorBody('尚未設定翻譯服務金鑰，請到 Cloudflare → Settings → Variables and Secrets 新增 OPENAI_API_KEY。'), 500);
   }
 
-  // 瀏覽器只送要翻的句子、目標語言、產業別；翻譯指令在後端組（functions/_lib/prompt.ts）
-  let parsed: ReturnType<typeof parseTranslateRequest>;
-  try {
-    parsed = parseTranslateRequest(await request.json());
-  } catch {
-    return json(errorBody('無效的請求內容'), 400);
+  let prompt: string;
+  let parsed: { chars: number };
+  if (isReview) {
+    const r = parseReviewRequest(body);
+    if (!('req' in r)) return json(errorBody(r.message), 400);
+    prompt = buildReviewPrompt(r.req);
+    parsed = r;
+  } else {
+    const r = parseTranslateRequest(body);
+    if (!('req' in r)) return json(errorBody(r.message), r.message.includes('重新整理') ? 403 : 400);
+    prompt = buildTranslatePrompt(r.req);
+    parsed = r;
   }
-  if (!('req' in parsed)) return json(errorBody(parsed.message), parsed.message.includes('重新整理') ? 403 : 400);
-  const prompt = buildTranslatePrompt(parsed.req);
 
   // ── 3. 額度：每份檔案要有工作單 ────────────────────────────────────────
   if (env.DB && me.credit) {
@@ -79,7 +95,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   // ── 翻譯 ───────────────────────────────────────────────────────────────
   const headers = { ...corsHeaders(env, request, 'POST, OPTIONS'), 'Content-Type': 'application/json', 'X-Translate-Model': provider.model };
   try {
-    const upstream = await callModel(provider, prompt);
+    const upstream = await callModel(provider, prompt, isReview ? REVIEW_SYSTEM_PROMPT : undefined);
     const text = await upstream.text();
     if (upstream.ok) return new Response(text, { status: 200, headers });
 

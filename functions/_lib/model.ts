@@ -3,6 +3,7 @@
 // 要換或加翻譯服務商時，記得一起更新 public/privacy.html。
 export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
 const SYSTEM_PROMPT = 'You are a helpful assistant that translates text into multiple languages and outputs only structured JSON.';
+export const REVIEW_SYSTEM_PROMPT = 'You are a meticulous translation reviewer. You compare each translation with its source, fix only real errors, and output only structured JSON.';
 
 export interface Provider {
   name: 'openai';
@@ -12,13 +13,14 @@ export interface Provider {
   options: Record<string, unknown>;   // 除了 model、messages 以外的參數
 }
 
-export function pickProvider(env: { OPENAI_API_KEY?: string; OPENAI_MODEL?: string }): Provider | null {
+// review = true：第二輪校對用的模型（OPENAI_REVIEW_MODEL，沒設就跟翻譯同一個）
+export function pickProvider(env: { OPENAI_API_KEY?: string; OPENAI_MODEL?: string; OPENAI_REVIEW_MODEL?: string }, review = false): Provider | null {
   if (env.OPENAI_API_KEY) {
     return {
       name: 'openai',
       url: 'https://api.openai.com/v1/chat/completions',
       key: env.OPENAI_API_KEY,
-      model: env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+      model: (review && env.OPENAI_REVIEW_MODEL) || env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
       options: {
         reasoning_effort: 'none',   // 翻譯不需要「思考」；開著會變慢，推理用的 token 也照輸出計費
         temperature: 0.3,           // 只有 reasoning_effort 為 none 時才能設
@@ -68,7 +70,7 @@ export function retryAfterMs(headers: Headers, body: any): number | null {
 export const isQuotaExhausted = (body: any) =>
   body?.error?.code === 'insufficient_quota' || body?.error?.type === 'insufficient_quota';
 
-export async function callModel(provider: Provider, prompt: string): Promise<Response> {
+export async function callModel(provider: Provider, prompt: string, systemPrompt = SYSTEM_PROMPT): Promise<Response> {
   let options = learned.get(provider.model) ?? provider.options;
   let adjustments = 0;
   let retries = 3;
@@ -83,7 +85,7 @@ export async function callModel(provider: Provider, prompt: string): Promise<Res
         body: JSON.stringify({
           model: provider.model,
           messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'system', content: systemPrompt },
             { role: 'user', content: prompt },
           ],
           ...options,

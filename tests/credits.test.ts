@@ -142,6 +142,32 @@ describe('翻譯 API 流程', () => {
     expect(none.body.error.message).toContain('額度已用完');
   });
 
+  it('校對模式（mode: review）：用校對指令、同一張工作單，字數只算原文；可另外指定校對模型', async () => {
+    const uid = newUid();
+    stubFetch({ [uid]: { history: 0 } });
+    const env = { DB: db, FIREBASE_PROJECT_ID: 'p', OPENAI_API_KEY: 'sk', OPENAI_REVIEW_MODEL: 'gpt-review-test' };
+    const token = `${uid}|${uid}@x.tw|yes`;
+    const job = await call(jobsPost, env, '/api/jobs', { token, body: { file: '點檢表.docx' } });
+    const headers = { 'X-Job-Id': job.body.jobId };
+
+    const body = { mode: 'review', items: [{ source: '溫度不得超過80°C', translation: 'Nhiệt độ có thể vượt quá 8°C' }], languages: ['越南文'], industry: '食品' };
+    const ok = await call(translatePost, env, '/api/translate', { token, body, headers });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('X-Translate-Model')).toBe('gpt-review-test');
+    const sent = JSON.parse(String((vi.mocked(fetch).mock.calls.filter(c => String(c[0]).includes('openai')).at(-1)![1] as RequestInit).body));
+    expect(sent.model).toBe('gpt-review-test');
+    expect(sent.messages[0].content).toContain('translation reviewer');
+    expect(sent.messages[1].content).toContain('翻譯校對員');
+    expect(sent.messages[1].content).toContain('Nhiệt độ có thể vượt quá 8°C');
+    const row = await db.prepare('SELECT calls, chars FROM jobs WHERE id = ?1').bind(job.body.jobId).first<{ calls: number; chars: number }>();
+    expect(row).toMatchObject({ calls: 1, chars: '溫度不得超過80°C'.length });   // 校對也算一次，字數只算原文
+
+    // 格式不對、沒帶工作單：一樣擋
+    expect((await call(translatePost, env, '/api/translate', { token, body: { ...body, languages: ['越南文', '英文'] }, headers })).status).toBe(400);
+    expect((await call(translatePost, env, '/api/translate', { token, body: { ...body, items: [] }, headers })).status).toBe(400);
+    expect((await call(translatePost, env, '/api/translate', { token, body })).status).toBe(403);
+  });
+
   it('Firestore 的舊額度會帶過來；管理員（ADMIN_EMAILS）開工作單不扣額度', async () => {
     const paid = newUid('paid'), boss = newUid('boss');
     stubFetch({ [paid]: { quota: 30, history: 4 }, [boss]: { history: 0 } });

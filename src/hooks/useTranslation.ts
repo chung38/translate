@@ -15,6 +15,10 @@ import { TranslateApiError, retryPlan } from '../utils/retryPlan';
 let currentJobId: string | null = null;
 export const setTranslationJob = (jobId: string | null) => { currentJobId = jobId; };
 
+// 「翻完再校對」開關（畫面 STEP 3 的選項，App.tsx 開始翻譯時設定）
+let reviewEnabled = true;
+export const setTranslationReview = (on: boolean) => { reviewEnabled = on; };
+
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 const extractTagIds = (text: string): number[] => {
@@ -193,6 +197,113 @@ export const repairTranslationTags = (sourceText: string, translatedText: string
   return rebuildWithSourceTags(sourceText, translatedText || '');
 };
 
+// ─── 第二輪校對 ──────────────────────────────────────────────────────────
+// 翻完一批之後，把「原文＋譯文」送回後端（mode: 'review'），模型只回要修正的那幾筆。
+// 修正不會照單全收：標籤對不上會先修，數字被改壞、中文殘留、譯文被砍掉大半的修正一律不採用。
+
+export interface ReviewFix {
+  lang: string;
+  type: string;      // 漏譯、譯錯、數字、語言、用詞、拼字、其他
+  source: string;    // 原文（去掉標籤，最多 60 字）
+  before: string;    // 原本的譯文（去掉標籤，最多 80 字）
+  after: string;     // 修正後的譯文（去掉標籤，最多 80 字）
+}
+
+export interface RawReviewFix { i: number; type?: string; fixed: string }
+
+const REVIEW_TYPE_NAMES = ['漏譯', '譯錯', '數字', '語言', '用詞', '拼字'];
+
+// 一次校對最多送幾個字（原文＋譯文），後端上限是 40000，留一點給指令
+export const REVIEW_MAX_CHARS = 30_000;
+export const REVIEW_MAX_ITEMS = 50;
+
+/** 這一段值不值得校對：譯文是空的、跟原文一模一樣（本來就是外文、純數字）就不送 */
+export const shouldReview = (source: string, translation: string) => {
+  const src = stripAllTags(source || '').trim();
+  const tgt = stripAllTags(translation || '').trim();
+  if (!src || !tgt) return false;
+  if (src.replace(/\s+/g, ' ') === tgt.replace(/\s+/g, ' ')) return false;
+  return /[\p{L}]/u.test(src);   // 只有數字、符號的段落不用校對
+};
+
+/** 依字數與筆數把要校對的段落切成幾批（保持原本順序） */
+export const chunkForReview = <T extends { source: string; translation: string }>(items: T[], maxChars = REVIEW_MAX_CHARS, maxItems = REVIEW_MAX_ITEMS): T[][] => {
+  const out: T[][] = [];
+  let cur: T[] = [];
+  let chars = 0;
+  for (const it of items) {
+    const n = it.source.length + it.translation.length;
+    if (cur.length && (chars + n > maxChars || cur.length >= maxItems)) { out.push(cur); cur = []; chars = 0; }
+    if (n > maxChars) continue;   // 單段就超過上限：不校對，維持原譯文
+    cur.push(it);
+    chars += n;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+};
+
+/** 解析模型回的校對結果：{"fixes":[{"i":0,"type":"數字","fixed":"..."}]}，格式不對就當作沒有修正 */
+export const parseReviewFixes = (content: string): RawReviewFix[] => {
+  const text = String(content || '').trim();
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first < 0 || last <= first) return [];
+  let parsed: any;
+  const raw = text.slice(first, last + 1);
+  try { parsed = JSON.parse(raw); }
+  catch {
+    try { parsed = JSON.parse(jsonrepair(raw)); } catch { return []; }
+  }
+  const fixes = Array.isArray(parsed?.fixes) ? parsed.fixes : [];
+  return fixes
+    .filter((f: any) => f && Number.isInteger(Number(f.i)) && typeof f.fixed === 'string')
+    .map((f: any) => ({ i: Number(f.i), type: typeof f.type === 'string' ? f.type : undefined, fixed: f.fixed }));
+};
+
+// 文字裡的數字（含小數點、千分位），排序後比對用
+const numberTokens = (text: string) =>
+  (stripAllTags(text).match(/\d+(?:[.,:]\d+)*/g) || []).map(n => n.replace(/,/g, '')).sort().join('|');
+
+/**
+ * 把校對結果套回譯文。回傳新的譯文陣列與實際採用的修正。
+ * 不採用的情況：編號不在這一批、修正是空的或跟原本一樣、
+ * 原譯文的數字跟原文對得上但修正後對不上、修正後品質檢查沒過、修正後的長度不到原本三成（被砍掉）。
+ */
+export const applyReviewFixes = (
+  sources: string[],
+  translations: string[],
+  fixes: RawReviewFix[],
+  lang: string
+): { translations: string[]; applied: ReviewFix[] } => {
+  const out = [...translations];
+  const applied: ReviewFix[] = [];
+  const used = new Set<number>();
+  for (const f of fixes) {
+    const i = f.i;
+    if (i < 0 || i >= sources.length || used.has(i)) continue;
+    const source = sources[i] || '';
+    const before = out[i] || '';
+    const fixed = repairTranslationTags(source, (f.fixed || '').trim());
+    const cleanFixed = stripAllTags(fixed).trim();
+    const cleanBefore = stripAllTags(before).trim();
+    if (!cleanFixed || cleanFixed === cleanBefore) continue;
+    if (translationNeedsQualityRetry(source, fixed, lang)) continue;
+    const srcNums = numberTokens(source);
+    if (numberTokens(before) === srcNums && numberTokens(fixed) !== srcNums) continue;
+    if (countVisible(cleanFixed) < countVisible(cleanBefore) * 0.3) continue;
+    out[i] = fixed;
+    used.add(i);
+    applied.push({
+      lang,
+      type: f.type && REVIEW_TYPE_NAMES.includes(f.type) ? f.type : '其他',
+      source: stripAllTags(source).trim().slice(0, 60),
+      before: cleanBefore.slice(0, 80),
+      after: cleanFixed.slice(0, 80),
+    });
+  }
+  return { translations: out, applied };
+};
+
 export const useTranslation = (
   user: User | null
 ) => {
@@ -205,10 +316,30 @@ export const useTranslation = (
   const [qualityIssues, setQualityIssues] = useState<QualityIssue[]>([]);
   const qualityIssuesRef = useRef<QualityIssue[]>([]);
   const isCancelledRef = useRef(false);
+  // 自動校對改過的地方（給畫面顯示「校對修正了幾處」）
+  const [reviewFixes, setReviewFixes] = useState<ReviewFix[]>([]);
+  const reviewFixesRef = useRef<ReviewFix[]>([]);
+  const reviewCountRef = useRef(0);
+  const [reviewCount, setReviewCount] = useState(0);
 
   const clearQualityIssues = () => {
     qualityIssuesRef.current = [];
     setQualityIssues([]);
+  };
+
+  const clearReviewFixes = () => {
+    reviewFixesRef.current = [];
+    reviewCountRef.current = 0;
+    setReviewFixes([]);
+    setReviewCount(0);
+  };
+
+  const reportReviewFixes = (fixes: ReviewFix[]) => {
+    if (fixes.length === 0) return;
+    reviewCountRef.current += fixes.length;
+    setReviewCount(reviewCountRef.current);
+    reviewFixesRef.current = [...reviewFixesRef.current, ...fixes].slice(0, 200);
+    setReviewFixes(reviewFixesRef.current);
   };
 
   const reportQualityIssues = (issues: QualityIssue[]) => {
@@ -243,6 +374,109 @@ export const useTranslation = (
     } catch (err) {
       console.error('Error saving to Firestore:', err);
     }
+  };
+
+  // 呼叫 /api/translate，回傳模型的文字內容。出錯時丟 TranslateApiError（由 retryPlan 決定要不要重試）
+  const callTranslateApi = async (body: Record<string, unknown>): Promise<string> => {
+    const controller = new AbortController();
+    // 5 分鐘：大批內容加上後端重試需要時間
+    const timeoutId = setTimeout(() => controller.abort(), 300000);
+    try {
+      // 後端會驗這個 token；沒有它，任何人都能拿這個端點當免費翻譯 proxy
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('登入狀態已失效，請重新登入後再試。');
+
+      const response = await fetch(TRANSLATE_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${idToken}`,
+          ...(currentJobId ? { 'X-Job-Id': currentJobId } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        let errorMessage = `HTTP error! status: ${response.status}`;
+        let code: string | undefined;
+        const errorText = await response.text();
+        try {
+          const errorData = JSON.parse(errorText);
+          errorMessage = errorData.error?.message || errorMessage;
+          code = errorData.error?.code;
+        } catch (e) {
+          errorMessage = errorText || errorMessage;
+        }
+        const retryAfter = Number(response.headers.get('Retry-After'));
+        throw new TranslateApiError(errorMessage, response.status, code, Number.isFinite(retryAfter) ? retryAfter : undefined);
+      }
+
+      const responseText = await response.text();
+      let data;
+      try {
+        data = JSON.parse(responseText);
+      } catch (e) {
+        throw new Error(`Invalid JSON from server: ${responseText.substring(0, 200)}`);
+      }
+      return String(data?.choices?.[0]?.message?.content ?? '').trim();
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
+  // 第二輪校對：對照原文檢查這一批譯文（單一語言），回傳修正後的譯文。
+  // 校對失敗（忙線重試後仍失敗、格式不對）就維持原譯文，不讓整份檔案失敗。
+  const reviewTranslations = async (
+    sources: string[],
+    translations: string[],
+    lang: string,
+    industry: string
+  ): Promise<string[]> => {
+    const items = sources
+      .map((source, idx) => ({ idx, source, translation: translations[idx] || '' }))
+      .filter(it => shouldReview(it.source, it.translation));
+    if (items.length === 0) return translations;
+
+    let out = [...translations];
+    for (const chunk of chunkForReview(items)) {
+      if (isCancelledRef.current) throw new Error('Cancelled');
+      let content = '';
+      for (let attempt = 0; ; attempt++) {
+        try {
+          content = await callTranslateApi({
+            mode: 'review',
+            items: chunk.map(it => ({ source: it.source, translation: it.translation })),
+            languages: [lang],
+            industry,
+          });
+          break;
+        } catch (err) {
+          const plan = attempt < 3 ? retryPlan(err, attempt) : null;
+          if (!plan || isCancelledRef.current) {
+            console.warn('[Review] 校對失敗，維持原譯文：', (err as Error)?.message);
+            content = '';
+            break;
+          }
+          await sleep(plan.waitMs);
+        }
+      }
+      if (!content) continue;
+      const fixes = parseReviewFixes(content);
+      if (fixes.length === 0) continue;
+      const { translations: fixed, applied } = applyReviewFixes(
+        chunk.map(it => it.source),
+        chunk.map(it => out[it.idx] || ''),
+        fixes,
+        lang
+      );
+      chunk.forEach((it, k) => { out[it.idx] = fixed[k]; });
+      if (applied.length) {
+        console.log(`[Review] ${lang} 校對修正 ${applied.length} 處`, applied);
+        reportReviewFixes(applied);
+      }
+    }
+    return out;
   };
 
   // 把一批文字拆成兩半分別翻，再接回來（順序不變）
@@ -281,55 +515,8 @@ export const useTranslation = (
     }
 
     try {
-      const body = { texts, languages: targetLangs, industry };   // 翻譯指令由後端組：functions/_lib/prompt.ts
-
-      const controller = new AbortController();
-      // Increase timeout to 5 minutes (300000ms) to handle large batches and server-side retries
-      const timeoutId = setTimeout(() => controller.abort(), 300000);
-
-      // 後端會驗這個 token；沒有它，任何人都能拿這個端點當免費翻譯 proxy
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) {
-        clearTimeout(timeoutId);
-        throw new Error('登入狀態已失效，請重新登入後再試。');
-      }
-
-      const response = await fetch(TRANSLATE_API_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`,
-          ...(currentJobId ? { 'X-Job-Id': currentJobId } : {}),
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        let errorMessage = `HTTP error! status: ${response.status}`;
-        let code: string | undefined;
-        const errorText = await response.text();
-        try {
-          const errorData = JSON.parse(errorText);
-          errorMessage = errorData.error?.message || errorMessage;
-          code = errorData.error?.code;
-        } catch (e) {
-          errorMessage = errorText || errorMessage;
-        }
-        const retryAfter = Number(response.headers.get('Retry-After'));
-        throw new TranslateApiError(errorMessage, response.status, code, Number.isFinite(retryAfter) ? retryAfter : undefined);
-      }
-
-      const responseText = await response.text();
-      let data;
-      try {
-        data = JSON.parse(responseText);
-      } catch (e) {
-        throw new Error(`Invalid JSON from server: ${responseText.substring(0, 200)}`);
-      }
-      const resultText = String(data?.choices?.[0]?.message?.content ?? '').trim();
+      // 翻譯指令由後端組：functions/_lib/prompt.ts
+      const resultText = await callTranslateApi({ texts, languages: targetLangs, industry });
 
       // Extremely robust JSON extraction: find the first { and the last }
       // This bypasses any markdown blocks (```json) or conversational chatter entirely.
@@ -443,6 +630,19 @@ export const useTranslation = (
         }
       }
 
+      // 翻完再校對（畫面上可以關掉）：只在最外層做，重翻用的內層呼叫不重複校對
+      if (reviewEnabled && qualityRetryCount === 0) {
+        for (const lang of targetLangs) {
+          const reviewed = await reviewTranslations(
+            texts,
+            normalizedTranslations.map(item => item[lang] || ''),
+            lang,
+            industry
+          );
+          reviewed.forEach((value, index) => { normalizedTranslations[index][lang] = value; });
+        }
+      }
+
       // 兩次重翻之後還是沒過的段落：保留現有內容（空白就退回原文），
       // 並記錄下來讓畫面提示，不再整份中斷。
       const unresolved: QualityIssue[] = [];
@@ -536,6 +736,9 @@ export const useTranslation = (
     translateBatch,
     cancelTranslation,
     qualityIssues,
-    clearQualityIssues
+    clearQualityIssues,
+    reviewFixes,
+    reviewCount,
+    clearReviewFixes
   };
 };

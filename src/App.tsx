@@ -27,7 +27,8 @@ import {
   Search,
   X,
   Settings,
-  MailCheck
+  MailCheck,
+  ShieldCheck
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { TranslationProgress } from './components/TranslationProgress';
@@ -37,7 +38,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { UpgradeModal } from './components/UpgradeModal';
 import { DeletedModal } from './components/DeletedModal';
 import { UserProfile } from './types';
-import { useTranslation, setTranslationJob } from './hooks/useTranslation';
+import { useTranslation, setTranslationJob, setTranslationReview } from './hooks/useTranslation';
 import { api, errorMessage, type Credit } from './utils/api';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
 import { processDocx, processExcel, processPdf, processPptx } from './utils/documentProcessors';
@@ -199,6 +200,8 @@ export default function App() {
   const [pdfLayoutMode, setPdfLayoutMode] = useState<PdfLayoutMode>('duplicate-page');
   // Word / Excel 輸出內容：bilingual = 原文＋譯文；translation-only = 只留譯文
   const [contentMode, setContentMode] = useState<ContentMode>('bilingual');
+  // 翻完再校對：on = 翻好一批後再對照原文檢查一次，自動修正漏譯、數字、用詞（多花一些時間與 API 費用）
+  const [reviewMode, setReviewMode] = useState<'on' | 'off'>('on');
   const [industry, setIndustry] = useState('');
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
   const [uploadStatus, setUploadStatus] = useState<Record<string, 'uploading' | 'success' | 'error'>>({});
@@ -220,7 +223,10 @@ export default function App() {
     translateBatch,
     cancelTranslation,
     qualityIssues,
-    clearQualityIssues
+    clearQualityIssues,
+    reviewFixes,
+    reviewCount,
+    clearReviewFixes
   } = useTranslation(user);
 
   const [reloadCounter, setReloadCounter] = useState(0);
@@ -721,6 +727,8 @@ export default function App() {
       setStatus('processing');
       setError(null);
       clearQualityIssues();
+      clearReviewFixes();
+      setTranslationReview(reviewMode === 'on');
       setProgress(0);
       setFileProgress({});
       setOutputs([]);
@@ -1022,6 +1030,27 @@ export default function App() {
             )}
             </AnimatePresence>
 
+            {reviewCount > 0 && status !== 'processing' && status !== 'translating' && status !== 'generating' && (
+              <details className="note note--signal mb-4 !block">
+                <summary className="cursor-pointer">
+                  <ShieldCheck className="w-4 h-4 inline -mt-0.5 mr-1" />
+                  <b>自動校對修正了 {reviewCount} 處</b>（點開看）
+                </summary>
+                <p className="mt-1">翻完後已對照原文再檢查一次，以下的地方已直接改在檔案裡。</p>
+                <ul className="list-disc pl-4 mt-1 space-y-1">
+                  {reviewFixes.slice(0, 10).map((f, i) => (
+                    <li key={i}>
+                      [{f.lang}・{f.type}] {f.source}
+                      <br /><span className="opacity-70 line-through">{f.before}</span>
+                      <br /><span>{f.after}</span>
+                    </li>
+                  ))}
+                </ul>
+                {reviewCount > 10 && <p className="mt-1">…等共 {reviewCount} 處</p>}
+                <button type="button" onClick={() => clearReviewFixes()} className="mt-2 text-xs underline opacity-70 hover:opacity-100">關閉</button>
+              </details>
+            )}
+
             {qualityIssues.length > 0 && (
               <div className="note note--brass mb-4">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -1241,8 +1270,12 @@ export default function App() {
                 <div><b>{files.length}</b><span>份文件</span></div>
                 <div><b>{selectedLanguages.length}</b><span>種語言</span></div>
               </div>
-              {(files.some(f => /\.(docx|xlsx)$/i.test(f.name)) || files.some(f => f.name.toLowerCase().endsWith('.pptx')) || files.some(f => f.name.toLowerCase().endsWith('.pdf'))) && (
-                <div className="tcard__opts">
+              <div className="tcard__opts">
+                <OptionRow compact n="05" label="翻完再校對" value={reviewMode} onChange={v => setReviewMode(v as 'on' | 'off')}
+                  options={[
+                    { value: 'on', title: '開（建議）', desc: '翻好後再對照原文檢查一次，自動修正漏譯、譯錯、數字單位不符、前後用詞不一。翻譯時間會長一些。' },
+                    { value: 'off', title: '關', desc: '只翻一次，速度較快。' },
+                  ]} />
               {files.some(f => /\.(docx|xlsx)$/i.test(f.name)) && (
                 <OptionRow compact n="05" label="Word / Excel 內容" hint="只影響 Word、Excel" value={contentMode} onChange={v => setContentMode(v as ContentMode)}
                   options={[
@@ -1267,8 +1300,7 @@ export default function App() {
                   ]} />
               )}
 
-                </div>
-              )}
+              </div>
             {/* Progress & Status */}
             <TranslationProgress 
               status={status} 

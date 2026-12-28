@@ -3,6 +3,7 @@ export interface Env {
   FIREBASE_PROJECT_ID: string;   // 驗證登入用
   OPENAI_API_KEY?: string;       // 翻譯用（OpenAI，預設模型 gpt-6-luna）
   OPENAI_MODEL?: string;         // 選填：換別的 OpenAI 模型
+  OPENAI_REVIEW_MODEL?: string;  // 選填：第二輪校對用的模型，沒設就跟翻譯用同一個
   ALLOWED_ORIGIN?: string;       // 選填：允許哪些其他網站呼叫（逗號分隔）；自己網站一律允許
   ADMIN_EMAILS?: string;         // 管理員 Email（逗號分隔）。後端只認這裡，不認使用者自己能改的資料
   FREE_QUOTA?: string;           // 新帳號免費幾份檔案，預設 2

@@ -70,7 +70,78 @@ export function buildTranslatePrompt({ texts, languages: targetLangs, industry }
          - 原文中的中文正文必須完整翻譯，不得因為句子內含英文專有名詞、設備名稱、縮寫或型號而略過其餘中文。
          - Interlock、LOTO、HMI、AUTO、MANUAL、VETO、Human Limits 等術語可依語意保留，但周圍所有中文必須完整翻譯。
          - 若目標語言為印尼文，譯文不得殘留中文字，也禁止出現「jika 不幸 menimbulkan」這類中印混雜內容。
+      14. **忠實與精確（極度重要）：**
+         - 數字、金額、日期、時間、百分比、單位（如 °C、kg、mm、V、bar）、型號、料號、電話必須與原文完全一致，不可換算、四捨五入、改寫或省略。
+         - 「禁止」「不得」「嚴禁」「必須」「應」「可以」等語氣與否定詞要準確翻出，不可弱化、遺漏或顛倒（例如「不得」不可譯成「可以」）。
+         - 不可加入原文沒有的內容或說明，也不可省略原文任何部分（括號內文字、條件、例外、步驟編號都要翻）。
+         - 中文人名、公司名、品牌名照原文保留，不要音譯或意譯。
+         - 同一批內容中，同一個詞或術語要用同一種譯法。
 
       待翻譯內容陣列：
       ${JSON.stringify(texts)}`;
+}
+
+// ─── 校對（第二輪）───────────────────────────────────────────────────────
+// 翻完之後把「原文＋譯文」再送一次，請模型只挑出真正的錯誤並給修正後的整段譯文。
+// 回傳的修正由瀏覽器再檢查一次（標籤、數字、中文殘留）才會採用，見 src/utils/review.ts。
+
+export const MAX_REVIEW_ITEMS = 50;
+
+export interface ReviewItem { source: string; translation: string }
+export interface ReviewRequest { items: ReviewItem[]; language: string; industry: string }
+
+const cleanIndustry = (v: unknown) => typeof v === 'string'
+  ? v.replace(/[\r\n\t`"'「」{}\[\]<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_INDUSTRY_CHARS)
+  : '';
+
+// 檢查校對請求：{ mode: 'review', items: [{ source, translation }], languages: [一種語言], industry }
+// chars 只算原文字數（跟翻譯時一樣），工作單的字數上限才會維持「文件大小」的意思
+export function parseReviewRequest(body: any): { ok: true; req: ReviewRequest; chars: number } | { ok: false; message: string } {
+  const items = body?.items, languages = body?.languages;
+  if (!Array.isArray(items) || !items.length || items.length > MAX_REVIEW_ITEMS
+      || !items.every((it: any) => it && typeof it.source === 'string' && typeof it.translation === 'string')) {
+    return { ok: false, message: '無效的請求內容（items）' };
+  }
+  if (items.some((it: ReviewItem) => it.source.length > MAX_CHARS_PER_TEXT || it.translation.length > MAX_CHARS_PER_TEXT)) {
+    return { ok: false, message: '有段落太長，超過單段處理上限。' };
+  }
+  const total = items.reduce((n: number, it: ReviewItem) => n + it.source.length + it.translation.length, 0);
+  if (total > MAX_CHARS_PER_CALL) return { ok: false, message: '文本內容過長，超過系統單次處理限制。' };
+  if (!Array.isArray(languages) || languages.length !== 1 || !(TARGET_LANGUAGES as readonly unknown[]).includes(languages[0])) {
+    return { ok: false, message: '無效的請求內容（languages）' };
+  }
+  const chars = items.reduce((n: number, it: ReviewItem) => n + it.source.length, 0);
+  return {
+    ok: true,
+    req: { items: items.map((it: ReviewItem) => ({ source: it.source, translation: it.translation })), language: languages[0], industry: cleanIndustry(body.industry) },
+    chars,
+  };
+}
+
+export const REVIEW_TYPES = ['漏譯', '譯錯', '數字', '語言', '用詞', '拼字'] as const;
+
+export function buildReviewPrompt({ items, language, industry }: ReviewRequest): string {
+  const industryContext = industry ? `，熟悉「${industry}」行業的專業術語` : '';
+  const list = items.map((it, i) => ({ i, src: it.source, tgt: it.translation }));
+  return `你是嚴謹的翻譯校對員${industryContext}。下面每一筆是中文「原文」(src) 和它的「${language}譯文」(tgt)。
+請逐筆對照原文檢查譯文，只找出真正的錯誤並修正。要抓的錯誤：
+1. 漏譯：原文的內容（短詞、括號內文字、條件、否定詞、步驟）在譯文裡不見了。
+2. 譯錯：意思錯誤或相反，特別是「禁止／不得／必須／應／可以」等語氣與否定、主詞與動作對象。
+3. 數字：數字、金額、日期、時間、百分比、單位、型號、電話與原文不一致（例如 80°C 寫成 8°C、每 2 小時寫成每 3 小時）。
+4. 語言：譯文不是${language}、夾雜其他語言，或殘留沒翻的中文。中文人名、公司名、品牌名照原文保留，不算錯。
+5. 用詞：這一批裡同一個術語前後譯法不一致，統一成最正確的那一種。
+6. 拼字：拼錯的字，或拼音文字的字母被空格拆散（例如 P e m o h o n）。
+不算錯、不要改：措辭風格、同義詞、語序等「可以更好」但意思正確的地方。沒有錯就不要列。
+
+修正規則：
+- 只列出需要修正的那幾筆，fixed 是修正後的「整段」譯文，不是只給改的字。
+- 原文中的 [f0]...[/f0] 這類標籤必須原封不動保留在 fixed 中，編號與數量都和原文一樣。
+- 保留原譯文中正確的部分和排版空白，只改錯的地方，不要整段重寫。
+- fixed 裡不要加語言名稱、說明或 Markdown。
+
+只回傳 JSON：{"fixes":[{"i":編號,"type":"${REVIEW_TYPES.join('|')}","fixed":"修正後的整段譯文"}]}
+全部正確就回傳 {"fixes":[]}。
+
+待校對內容：
+${JSON.stringify(list)}`;
 }
