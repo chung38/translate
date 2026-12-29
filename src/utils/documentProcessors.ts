@@ -206,6 +206,12 @@ export const excelCellScopes = (
 export const neededLanguages = (text: string, targetLanguages: string[]) =>
   targetLanguages.filter(lang => !alreadyHasLanguage(text, lang));
 
+// 翻譯函式可以帶一個 prepareDocument：開始分批翻譯前先把整份文件交給它，
+// 整理人名與專有名詞的對照表（src/hooks/useTranslation.ts）。沒有就跳過。
+export type TranslateBatchFn = ((texts: string[], targetLangs: string[], industry: string) => Promise<Record<string, string>[]>) & {
+  prepareDocument?: (texts: string[], targetLangs: string[], industry: string) => Promise<void>;
+};
+
 // ─── 共用的分批翻譯 ────────────────────────────────────────────────────────
 // 依「每一項還缺哪些語言」分組，只把真正需要的語言送去 API。
 // 回傳以 id 為 key 的結果，取代原本用陣列位置對應 —— 位置對應只要 API 少回
@@ -227,6 +233,7 @@ export const translateItemsByLanguage = async (
 ): Promise<Map<string, Record<string, string>>> => {
   const out = new Map<string, Record<string, string>>();
   const groups = new Map<string, { id: string; text: string }[]>();
+  const toTranslate: string[] = [];   // 依文件順序，給對照表用
 
   for (const item of items) {
     out.set(item.id, {});
@@ -236,6 +243,7 @@ export const translateItemsByLanguage = async (
     const scopes = item.scopeTexts?.length ? item.scopeTexts : [ownText];
     const needed = targetLanguages.filter(lang => stillNeedsLanguage(ownText, scopes, lang));
     if (needed.length === 0) continue;   // 這個範圍已經有目標語言 → 完全不送 API
+    toTranslate.push(item.text);
     const key = needed.join('\u0001');
     if (!groups.has(key)) groups.set(key, []);
     (groups.get(key) as { id: string; text: string }[]).push(item);
@@ -262,6 +270,9 @@ export const translateItemsByLanguage = async (
   const total = [...uniques.values()].reduce((s, g) => s + g.length, 0);
   let done = 0;
   if (total === 0) { onProgress?.(1, 1); return out; }
+
+  // 先整理整份文件的人名與專有名詞對照表，每一批才會用同一個譯名
+  await (translateBatch as TranslateBatchFn).prepareDocument?.(toTranslate, targetLanguages, industry);
 
   const batchSize = 10;
   const concurrency = 3;
@@ -1567,7 +1578,9 @@ export const processDocx = async (
             if (appendedRuns) langRunGroups.push(appendedRuns);
           });
 
-          const lineBreak = `<w:r><w:br/></w:r>`;
+          // 換行前留一個空白：Word 裡看不出來，但複製文字或給其他程式讀時，
+          // 原文和譯文才不會黏成「工號Mã số nhân viên」
+          const lineBreak = `<w:r><w:t xml:space="preserve"> </w:t><w:br/></w:r>`;
           const appendedRuns = translationOnly
             ? langRunGroups.join(lineBreak)
             : langRunGroups.map(runs => lineBreak + runs).join('');
@@ -2305,6 +2318,9 @@ export const processPdf = async (
   const batchSize = 15;
   const concurrency = 3;
   const translatedLines: Record<string, string>[] = new Array(allLineTexts.length);
+
+  // 先整理整份文件的人名與專有名詞對照表，每一批才會用同一個譯名
+  await (translateBatch as TranslateBatchFn).prepareDocument?.(allLineTexts, targetLanguages, industry);
 
   for (let i = 0; i < allLineTexts.length; i += batchSize * concurrency) {
     if (isCancelledRef.current) throw new Error('Cancelled');

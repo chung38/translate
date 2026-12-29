@@ -5,7 +5,7 @@ import { buildTranslatePrompt, MAX_CHARS_PER_CALL, parseTranslateRequest } from 
 describe('parseTranslateRequest', () => {
   it('接受正常的翻譯請求並算出字數', () => {
     const r = parseTranslateRequest({ texts: ['打開總電源', '日期'], languages: ['越南文', '英文'], industry: '電子' });
-    expect(r).toEqual({ ok: true, req: { texts: ['打開總電源', '日期'], languages: ['越南文', '英文'], industry: '電子' }, chars: 7 });
+    expect(r).toEqual({ ok: true, req: { texts: ['打開總電源', '日期'], languages: ['越南文', '英文'], industry: '電子', glossary: [], address: {} }, chars: 7 });
   });
 
   it('拒絕舊版自己組好的指令、未知語言、重複語言、空內容、超長內容', () => {

@@ -10,7 +10,7 @@ import { applyReviewFixes, chunkForReview, parseReviewFixes, shouldReview } from
 describe('parseReviewRequest', () => {
   it('接受一種語言的原文＋譯文，字數只算原文', () => {
     const r = parseReviewRequest({ mode: 'review', items: [{ source: '日期', translation: 'Ngày' }], languages: ['越南文'], industry: '電子' });
-    expect(r).toEqual({ ok: true, req: { items: [{ source: '日期', translation: 'Ngày' }], language: '越南文', industry: '電子' }, chars: 2 });
+    expect(r).toEqual({ ok: true, req: { items: [{ source: '日期', translation: 'Ngày' }], language: '越南文', industry: '電子', glossary: [], address: {} }, chars: 2 });
   });
 
   it('拒絕多種語言、未知語言、空內容、格式不對、超長、太多筆', () => {
@@ -43,12 +43,12 @@ describe('buildReviewPrompt', () => {
 });
 
 describe('翻譯指令加嚴', () => {
-  it('要求數字單位一致、語氣與否定準確、不增不減、人名品牌保留', () => {
+  it('要求數字單位一致、語氣與否定準確、不增不減、編號後留空格', () => {
     const p = buildTranslatePrompt({ texts: ['a'], languages: ['越南文'], industry: '' });
-    expect(p).toContain('數字、金額、日期、時間');
+    expect(p).toContain('數字、金額、時間、百分比');
     expect(p).toContain('「不得」不可譯成「可以」');
     expect(p).toContain('不可省略原文任何部分');
-    expect(p).toContain('中文人名、公司名、品牌名照原文保留');
+    expect(p).toContain('Q8 Anh/chị');
   });
 });
 

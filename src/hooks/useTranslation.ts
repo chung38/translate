@@ -89,14 +89,19 @@ export const hasMixedLanguage = (source: string, translated: string, targetLang:
   return false;
 };
 
+// 譯名後面附的原文中文，例如「Khang Tài Hoa (康財華)」：是故意留的，不算漏翻
+const NAME_NOTE_RE = /\s?[（(][\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff·・\s]{1,12}[)）]/g;
+export const stripNameNotes = (text: string) => text.replace(NAME_NOTE_RE, '');
+
 export const translationNeedsQualityRetry = (
   source: string,
   translated: string,
   targetLang: string
 ): boolean => {
   const cleanSource = stripAllTags(source || '').trim();
-  const cleanTarget = stripAllTags(translated || '').trim();
-  if (!cleanTarget) return true;
+  if (!stripAllTags(translated || '').trim()) return true;
+  const cleanTarget = stripNameNotes(stripAllTags(translated || '')).trim();
+  if (!cleanTarget) return false;   // 只剩附註的原文（例如只有人名的格子）
 
   if (hasMixedLanguage(cleanSource, cleanTarget, targetLang)) return true;
 
@@ -197,6 +202,133 @@ export const repairTranslationTags = (sourceText: string, translatedText: string
   return rebuildWithSourceTags(sourceText, translatedText || '');
 };
 
+// ─── 整份文件的對照表（人名、專有名詞、反覆出現的用語）──────────────────
+// 翻譯前先把整份文件送一次（mode: 'glossary'），每個人名、專有名詞定一個譯名；
+// 之後每一批翻譯和校對都帶著這一批用得到的那幾條，同一個人整份文件只會有一種寫法。
+// 人名第一次出現的那一段，譯名後面附上原文中文，例如「Khang Tài Hoa (康財華)」，方便對照。
+
+export interface DocTerm {
+  zh: string;
+  type: string;                     // 人名、公司、地名、用語
+  tr: Record<string, string>;       // 語言 → 譯名
+  firstSource?: string;             // 第一次出現的那一段（去掉標籤、空白統一）
+}
+
+let docTerms: DocTerm[] = [];
+let docAddress: Record<string, string> = {};
+let docTexts: string[] = [];        // 已經整理過的段落（依文件順序）
+const docTextSet = new Set<string>();
+
+const MAX_DOC_TERMS = 150;
+const MAX_GUIDE_ENTRIES = 60;       // 後端一次最多收 60 條
+export const GLOSSARY_MAX_CHARS = 30_000;
+export const GLOSSARY_MAX_TEXTS = 400;
+
+const normText = (t: string) => stripAllTags(t || '').replace(/\s+/g, ' ').trim();
+
+/** 每份檔案開始翻譯前清空（App.tsx 呼叫） */
+export const startDocumentGlossary = () => {
+  docTerms = [];
+  docAddress = {};
+  docTexts = [];
+  docTextSet.clear();
+};
+
+export const getDocumentGlossary = () => ({ terms: docTerms.map(t => ({ ...t, tr: { ...t.tr } })), address: { ...docAddress } });
+
+// 譯名要是目標語言看得懂的文字：泰文要有泰文字母，越南文、印尼文、英文要有拉丁字母；都不能有中文
+const validTermTranslation = (value: string, lang: string) => {
+  const v = (value || '').trim();
+  if (!v || v.length > 80 || HAN_RE.test(v) || /[\n\r]/.test(v)) return false;
+  const base = langBase(lang);
+  if (base === 'th') return THAI_RE.test(v);
+  if (['vi', 'id', 'en'].includes(base)) return LATIN_RE.test(v) && !THAI_RE.test(v);
+  return true;
+};
+
+/**
+ * 把模型回的對照表併進這份文件的對照表。已經有的詞保留原本的譯名（只補缺的語言），
+ * 原文沒出現、太短（一個字）、譯名不合格的都不收。回傳實際收下幾條。
+ */
+export const mergeDocGlossary = (content: string, languages: string[], texts: string[]): number => {
+  const text = String(content || '').trim();
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first < 0 || last <= first) return 0;
+  let parsed: any;
+  const raw = text.slice(first, last + 1);
+  try { parsed = JSON.parse(raw); }
+  catch {
+    try { parsed = JSON.parse(jsonrepair(raw)); } catch { return 0; }
+  }
+  let added = 0;
+  const terms = Array.isArray(parsed?.terms) ? parsed.terms : [];
+  for (const t of terms) {
+    const zh = typeof t?.zh === 'string' ? t.zh.trim() : '';
+    if (countHan(zh) < 2 || zh.length > 40) continue;
+    const firstSource = docTexts.find(s => s.includes(zh)) ?? texts.map(normText).find(s => s.includes(zh));
+    if (!firstSource) continue;   // 原文裡找不到：模型自己編的，不收
+    const tr: Record<string, string> = {};
+    for (const lang of languages) {
+      const v = typeof t?.tr?.[lang] === 'string' ? t.tr[lang].trim() : '';
+      if (validTermTranslation(v, lang)) tr[lang] = v;
+    }
+    if (!Object.keys(tr).length) continue;
+    const known = docTerms.find(d => d.zh === zh);
+    if (known) {
+      for (const [lang, v] of Object.entries(tr)) if (!known.tr[lang]) known.tr[lang] = v;
+      continue;
+    }
+    if (docTerms.length >= MAX_DOC_TERMS) break;
+    docTerms.push({ zh, type: typeof t?.type === 'string' ? t.type.slice(0, 10) : '用語', tr, firstSource });
+    added++;
+  }
+  const address = parsed?.address;
+  if (address && typeof address === 'object') {
+    for (const lang of languages) {
+      const v = typeof address[lang] === 'string' ? address[lang].trim() : '';
+      if (!docAddress[lang] && v && v.length <= 20 && !HAN_RE.test(v)) docAddress[lang] = v;
+    }
+  }
+  return added;
+};
+
+/** 這一批文字用得到的對照表與稱呼（要送給後端的部分）。沒有就回傳空物件 */
+export const docGuideFor = (texts: string[], languages: string[]) => {
+  const plain = texts.map(normText).join('\n');
+  const glossary = docTerms
+    .filter(t => plain.includes(t.zh) && languages.some(l => t.tr[l]))
+    .sort((a, b) => b.zh.length - a.zh.length)
+    .slice(0, MAX_GUIDE_ENTRIES)
+    .map(t => ({ zh: t.zh, tr: Object.fromEntries(languages.filter(l => t.tr[l]).map(l => [l, t.tr[l]])) }));
+  const address = Object.fromEntries(languages.filter(l => docAddress[l]).map(l => [l, docAddress[l]]));
+  return {
+    ...(glossary.length ? { glossary } : {}),
+    ...(Object.keys(address).length ? { address } : {}),
+  };
+};
+
+/**
+ * 人名第一次出現的那一段：譯名後面附上原文中文，例如「Khang Tài Hoa (康財華)」。
+ * 只在譯文真的用了對照表的譯名時才加，已經附過的不重複加。
+ */
+export const annotateFirstMentions = (sources: string[], translations: string[], lang: string): string[] =>
+  translations.map((translated, i) => {
+    const src = normText(sources[i] || '');
+    let out = translated || '';
+    for (const term of docTerms) {
+      if (term.type !== '人名' || term.firstSource !== src) continue;
+      const name = term.tr[lang];
+      if (!name) continue;
+      const at = out.indexOf(name);
+      if (at < 0) continue;
+      const after = out.slice(at + name.length);
+      if (/^\s?[（(]/.test(after) && after.includes(term.zh)) continue;
+      out = out.slice(0, at + name.length) + ` (${term.zh})` + after;
+    }
+    return out;
+  });
+
 // ─── 第二輪校對 ──────────────────────────────────────────────────────────
 // 翻完一批之後，把「原文＋譯文」送回後端（mode: 'review'），模型只回要修正的那幾筆。
 // 修正不會照單全收：標籤對不上會先修，數字被改壞、中文殘留、譯文被砍掉大半的修正一律不採用。
@@ -260,9 +392,22 @@ export const parseReviewFixes = (content: string): RawReviewFix[] => {
     .map((f: any) => ({ i: Number(f.i), type: typeof f.type === 'string' ? f.type : undefined, fixed: f.fixed }));
 };
 
-// 文字裡的數字（含小數點、千分位），排序後比對用
-const numberTokens = (text: string) =>
-  (stripAllTags(text).match(/\d+(?:[.,:]\d+)*/g) || []).map(n => n.replace(/,/g, '')).sort().join('|');
+// 文字裡的數字，統一寫法後比對用：千分位（1,500／1.500）去掉、小數點統一成「.」、去掉前面的 0
+const normNumber = (n: string) => {
+  if (/^\d{1,3}(?:[.,]\d{3})+$/.test(n)) return String(Number(n.replace(/[.,]/g, '')));
+  if (/^\d+[.,]\d+$/.test(n)) return n.replace(',', '.');
+  if (/^\d+$/.test(n)) return String(Number(n));
+  return n.split(/[.,:]/).map(x => String(Number(x))).join(':');
+};
+export const numberList = (text: string) =>
+  (stripAllTags(text).match(/\d+(?:[.,:]\d+)*/g) || []).map(normNumber);
+
+// 原文的民國年（例：115年）換成西元年（2026），日期改寫時允許出現
+const rocYearsAsGregorian = (text: string) =>
+  [...stripAllTags(text).matchAll(/(?:民國\s*)?(\d{2,3})\s*年/g)]
+    .map(m => Number(m[1]))
+    .filter(y => y >= 1 && y <= 200)
+    .map(y => String(y + 1911));
 
 /**
  * 把校對結果套回譯文。回傳新的譯文陣列與實際採用的修正。
@@ -288,8 +433,9 @@ export const applyReviewFixes = (
     const cleanBefore = stripAllTags(before).trim();
     if (!cleanFixed || cleanFixed === cleanBefore) continue;
     if (translationNeedsQualityRetry(source, fixed, lang)) continue;
-    const srcNums = numberTokens(source);
-    if (numberTokens(before) === srcNums && numberTokens(fixed) !== srcNums) continue;
+    // 修正裡冒出原文、原譯文都沒有的數字（例：6 bar 改成 8 bar）：不採用。民國年換成西元年可以
+    const allowedNums = new Set([...numberList(source), ...rocYearsAsGregorian(source), ...numberList(before)]);
+    if (numberList(fixed).some(n => !allowedNums.has(n))) continue;
     if (countVisible(cleanFixed) < countVisible(cleanBefore) * 0.3) continue;
     out[i] = fixed;
     used.add(i);
@@ -425,6 +571,50 @@ export const useTranslation = (
     }
   };
 
+  // 翻譯前：整理整份文件的對照表（人名、專有名詞、稱呼）。失敗就照常翻譯，不讓整份檔案失敗。
+  const prepareDocument = async (texts: string[], targetLangs: string[], industry: string): Promise<void> => {
+    const langs = targetLangs.filter(l => langBase(l) !== 'zh');
+    if (!langs.length) return;
+    const fresh: string[] = [];
+    for (const t of texts) {
+      const n = normText(t);
+      if (!n || docTextSet.has(n)) continue;
+      docTextSet.add(n);
+      docTexts.push(n);
+      if (HAN_RE.test(n) && n.length <= GLOSSARY_MAX_CHARS) fresh.push(n);
+    }
+    if (!fresh.length) return;
+
+    const chunks: string[][] = [];
+    let cur: string[] = [];
+    let chars = 0;
+    for (const t of fresh) {
+      if (cur.length && (chars + t.length > GLOSSARY_MAX_CHARS || cur.length >= GLOSSARY_MAX_TEXTS)) { chunks.push(cur); cur = []; chars = 0; }
+      cur.push(t);
+      chars += t.length;
+    }
+    if (cur.length) chunks.push(cur);
+
+    for (const chunk of chunks) {
+      if (isCancelledRef.current) throw new Error('Cancelled');
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const content = await callTranslateApi({ mode: 'glossary', texts: chunk, languages: langs, industry });
+          const added = mergeDocGlossary(content, langs, chunk);
+          console.log(`[Glossary] 收下 ${added} 條，共 ${docTerms.length} 條`, getDocumentGlossary());
+          break;
+        } catch (err) {
+          const plan = attempt < 3 ? retryPlan(err, attempt) : null;
+          if (!plan || isCancelledRef.current) {
+            console.warn('[Glossary] 整理對照表失敗，照常翻譯：', (err as Error)?.message);
+            break;
+          }
+          await sleep(plan.waitMs);
+        }
+      }
+    }
+  };
+
   // 第二輪校對：對照原文檢查這一批譯文（單一語言），回傳修正後的譯文。
   // 校對失敗（忙線重試後仍失敗、格式不對）就維持原譯文，不讓整份檔案失敗。
   const reviewTranslations = async (
@@ -449,6 +639,7 @@ export const useTranslation = (
             items: chunk.map(it => ({ source: it.source, translation: it.translation })),
             languages: [lang],
             industry,
+            ...docGuideFor(chunk.map(it => it.source), [lang]),
           });
           break;
         } catch (err) {
@@ -516,7 +707,7 @@ export const useTranslation = (
 
     try {
       // 翻譯指令由後端組：functions/_lib/prompt.ts
-      const resultText = await callTranslateApi({ texts, languages: targetLangs, industry });
+      const resultText = await callTranslateApi({ texts, languages: targetLangs, industry, ...docGuideFor(texts, targetLangs) });
 
       // Extremely robust JSON extraction: find the first { and the last }
       // This bypasses any markdown blocks (```json) or conversational chatter entirely.
@@ -643,6 +834,14 @@ export const useTranslation = (
         }
       }
 
+      // 人名第一次出現的那一段，譯名後面附上原文中文（只在最外層做一次）
+      if (qualityRetryCount === 0 && docTerms.length) {
+        for (const lang of targetLangs) {
+          const annotated = annotateFirstMentions(texts, normalizedTranslations.map(item => item[lang] || ''), lang);
+          annotated.forEach((value, index) => { normalizedTranslations[index][lang] = value; });
+        }
+      }
+
       // 兩次重翻之後還是沒過的段落：保留現有內容（空白就退回原文），
       // 並記錄下來讓畫面提示，不再整份中斷。
       const unresolved: QualityIssue[] = [];
@@ -720,6 +919,9 @@ export const useTranslation = (
   // will be defined here or imported.
   // For brevity, I'll export an object that contains the state and functions.
 
+  // 文件處理程式（documentProcessors.ts）開始翻譯前會呼叫 translateBatch.prepareDocument 整理對照表
+  const translateBatchWithGlossary = Object.assign(translateBatch, { prepareDocument });
+
   return {
     status,
     setStatus,
@@ -733,7 +935,7 @@ export const useTranslation = (
     setError,
     isCancelledRef,
     saveToFirestore,
-    translateBatch,
+    translateBatch: translateBatchWithGlossary,
     cancelTranslation,
     qualityIssues,
     clearQualityIssues,

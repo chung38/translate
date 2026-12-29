@@ -16,9 +16,10 @@ export const JOB_MAX_CALLS = 3000;   // 開了「翻完再校對」每批會多�
 export const JOB_MAX_CHARS = 3_000_000;   // 約 250 頁的文件翻 3 種語言（含失敗重送）再校對一次；校對只算原文字數
 export const JOB_TTL_MS = 12 * 3600_000;
 // 免費試用：每份檔案、每種語言最多約 5 萬字（約 25～30 頁的中文文件）。
-// 工作單的字數上限 = 這個數字 × 選的語言數 × 2.5（每種語言各送一次，校對再送一次原文，加上失敗重送）
+// 工作單的字數上限 = 這個數字 × 選的語言數 × 3.5（每種語言各送一次，校對再送一次原文，
+// 翻譯前整理人名對照表再送一次原文，加上失敗重送）
 export const DEFAULT_FREE_FILE_CHARS = 50_000;
-export const JOB_CHAR_FACTOR = 2.5;
+export const JOB_CHAR_FACTOR = 3.5;
 
 export interface Credit { uid: string; email: string | null; quota: number; used: number; updated_at?: string }
 export interface LedgerEntry { id: number; uid: string; kind: string; files: number; amount: number | null; note: string | null; by_email: string | null; created_at: string }

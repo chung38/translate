@@ -187,9 +187,9 @@ describe('免費試用每份檔案的字數上限', () => {
   beforeEach(() => { env = { DB: fakeD1().db, FIREBASE_PROJECT_ID: 'p', OPENAI_API_KEY: 'sk' }; });
   afterEach(() => vi.unstubAllGlobals());
 
-  it('上限：免費＝每種語言 5 萬字 × 語言數 × 2.5；付費維持原本的 300 萬', () => {
+  it('上限：免費＝每種語言 5 萬字 × 語言數 × 3.5；付費維持原本的 300 萬', () => {
     expect(jobCharCap('free', 1)).toBe(DEFAULT_FREE_FILE_CHARS * JOB_CHAR_FACTOR);
-    expect(jobCharCap('free', 3)).toBe(375_000);
+    expect(jobCharCap('free', 3)).toBe(525_000);
     expect(jobCharCap('paid', 3)).toBe(JOB_MAX_CHARS);
     expect(jobCharCap('free', 5, 10_000_000)).toBe(JOB_MAX_CHARS);   // 再怎麼調也不超過付費的上限
     const c = { uid: 'x', email: null, quota: 2, used: 0 };
@@ -215,9 +215,9 @@ describe('免費試用每份檔案的字數上限', () => {
     stubFetch();
     const { token } = newUser();
     const job = await call(jobsPost, env, '/api/jobs', { token, body: start('謊報.docx', ['越南文'], { chars: 10 }) });
-    expect(job.body.maxChars).toBe(125_000);
+    expect(job.body.maxChars).toBe(175_000);
     const chunk = ['字'.repeat(19_000), '字'.repeat(19_000)];   // 每次 38,000 字
-    for (let i = 0; i < 3; i++) expect((await translate(env, token, job.body.jobId, chunk)).status).toBe(200);
+    for (let i = 0; i < 4; i++) expect((await translate(env, token, job.body.jobId, chunk)).status).toBe(200);
     const over = await translate(env, token, job.body.jobId, chunk);
     expect(over.status).toBe(403);
     expect(over.body.error.code).toBe('JOB_INVALID');

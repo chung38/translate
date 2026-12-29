@@ -10,6 +10,7 @@
 //   4. 每人每日次數上限（管理員不限）
 // 共用的程式在 functions/_lib/。
 //
+// mode: 'glossary' 是翻譯前的第一步：整理整份文件的人名、專有名詞對照表與稱呼（只回對照表）。
 // mode: 'review' 是第二輪校對：瀏覽器送「原文＋譯文」，模型只回需要修正的那幾筆。
 // 檢查步驟、額度與次數上限都跟翻譯一樣（校對也算一次）。
 import type { Env } from '../_lib/env';
@@ -18,8 +19,8 @@ import { authenticate } from '../_lib/auth';
 import { loadMe } from '../_lib/account';
 import { freeFileChars, freeQuota, markJobSucceeded, tierOf, useJob, wanChars, type JobCheck } from '../_lib/credits';
 import { pruneUsage, takeDailySlot } from '../_lib/limits';
-import { callModel, isQuotaExhausted, pickProvider, REVIEW_SYSTEM_PROMPT } from '../_lib/model';
-import { buildReviewPrompt, buildTranslatePrompt, parseReviewRequest, parseTranslateRequest } from '../_lib/prompt';
+import { callModel, GLOSSARY_SYSTEM_PROMPT, isQuotaExhausted, pickProvider, REVIEW_SYSTEM_PROMPT } from '../_lib/model';
+import { buildGlossaryPrompt, buildReviewPrompt, buildTranslatePrompt, parseGlossaryRequest, parseReviewRequest, parseTranslateRequest } from '../_lib/prompt';
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
@@ -45,6 +46,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     return json(errorBody('無效的請求內容'), 400);
   }
   const isReview = body?.mode === 'review';
+  const isGlossary = body?.mode === 'glossary';
 
   const provider = pickProvider(env, isReview);
   if (!provider) {
@@ -53,7 +55,12 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
   let prompt: string;
   let parsed: { chars: number; languages: string[] };
-  if (isReview) {
+  if (isGlossary) {
+    const r = parseGlossaryRequest(body);
+    if (!('req' in r)) return json(errorBody(r.message), 400);
+    prompt = buildGlossaryPrompt(r.req);
+    parsed = { chars: r.chars, languages: r.req.languages };
+  } else if (isReview) {
     const r = parseReviewRequest(body);
     if (!('req' in r)) return json(errorBody(r.message), 400);
     prompt = buildReviewPrompt(r.req);
@@ -103,7 +110,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   // ── 翻譯 ───────────────────────────────────────────────────────────────
   const headers = { ...corsHeaders(env, request, 'POST, OPTIONS'), 'Content-Type': 'application/json', 'X-Translate-Model': provider.model };
   try {
-    const upstream = await callModel(provider, prompt, isReview ? REVIEW_SYSTEM_PROMPT : undefined);
+    const upstream = await callModel(provider, prompt, isReview ? REVIEW_SYSTEM_PROMPT : isGlossary ? GLOSSARY_SYSTEM_PROMPT : undefined);
     const text = await upstream.text();
     if (upstream.ok) {
       // 這份檔案第一次翻譯成功：之後失敗就不退額度（12 小時內重試同一份檔案仍然不扣）

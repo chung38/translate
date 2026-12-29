@@ -9,7 +9,64 @@ export const MAX_CHARS_PER_TEXT = 20_000;
 export const MAX_CHARS_PER_CALL = 40_000;
 export const MAX_INDUSTRY_CHARS = 30;
 
-export interface TranslateRequest { texts: string[]; languages: string[]; industry: string }
+// 整份文件共用的對照表（人名、專有名詞、反覆出現的用語），由瀏覽器先送 mode: 'glossary' 整理出來，
+// 之後每一批翻譯、校對都帶著「這一批用得到的那幾條」，同一個人整份文件只會有一種譯名。
+export interface GlossaryEntry { zh: string; tr: Record<string, string> }
+export interface DocGuide {
+  glossary: GlossaryEntry[];
+  address: Record<string, string>;   // 第二人稱稱呼，例如 { 越南文: 'chị' }
+}
+export interface TranslateRequest extends Partial<DocGuide> { texts: string[]; languages: string[]; industry: string }
+
+export const MAX_GLOSSARY_ENTRIES = 60;
+const MAX_TERM_CHARS = 40;
+const MAX_TERM_TRANSLATION_CHARS = 80;
+const MAX_ADDRESS_CHARS = 20;
+
+// 對照表與稱呼會放進指令：去掉換行、控制字元，限制長度與筆數，不能拿來夾帶其他指令
+const cleanShort = (v: unknown, max: number) => typeof v === 'string'
+  ? v.replace(/[\u0000-\u001f\u007f`<>{}]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+  : '';
+
+export function parseDocGuide(body: any, languages: readonly string[]): DocGuide {
+  const glossary: GlossaryEntry[] = [];
+  if (Array.isArray(body?.glossary)) {
+    for (const e of body.glossary.slice(0, MAX_GLOSSARY_ENTRIES)) {
+      const zh = cleanShort(e?.zh, MAX_TERM_CHARS);
+      if (!zh || !e?.tr || typeof e.tr !== 'object') continue;
+      const tr: Record<string, string> = {};
+      for (const lang of languages) {
+        const v = cleanShort(e.tr[lang], MAX_TERM_TRANSLATION_CHARS);
+        if (v) tr[lang] = v;
+      }
+      if (Object.keys(tr).length) glossary.push({ zh, tr });
+    }
+  }
+  const address: Record<string, string> = {};
+  if (body?.address && typeof body.address === 'object') {
+    for (const lang of languages) {
+      const v = cleanShort(body.address[lang], MAX_ADDRESS_CHARS).replace(/["'「」]/g, '');
+      if (v) address[lang] = v;
+    }
+  }
+  return { glossary, address };
+}
+
+// 對照表與稱呼的指令段落（翻譯、校對共用）。沒有就回傳空字串
+export function docGuideSection(guide: Partial<DocGuide>, languages: readonly string[], n: number): string {
+  const lines: string[] = [];
+  const entries = (guide.glossary || [])
+    .map(e => ({ zh: e.zh, tr: Object.fromEntries(languages.filter(l => e.tr[l]).map(l => [l, e.tr[l]])) }))
+    .filter(e => Object.keys(e.tr).length);
+  if (entries.length) {
+    lines.push(`${n}. **本文件對照表（必須照用）：** 下列人名、專有名詞與用語在整份文件都要用同一個譯法。原文出現左邊的中文時，譯文一律照表寫右邊的譯名，不可改寫、不可另外音譯、也不可保留中文：
+         ${JSON.stringify(entries)}`);
+    n++;
+  }
+  const addr = languages.filter(l => guide.address?.[l]).map(l => `${l}一律用「${guide.address![l]}」`);
+  if (addr.length) lines.push(`${n}. **稱呼一致：** 整份文件對讀者或受訪者的第二人稱稱呼要統一：${addr.join('；')}。`);
+  return lines.length ? '\n      ' + lines.join('\n      ') + '\n' : '';
+}
 
 // 檢查瀏覽器送來的內容；不合格回傳錯誤訊息
 export function parseTranslateRequest(body: any): { ok: true; req: TranslateRequest; chars: number } | { ok: false; message: string } {
@@ -30,10 +87,42 @@ export function parseTranslateRequest(body: any): { ok: true; req: TranslateRequ
   const industry = typeof body.industry === 'string'
     ? body.industry.replace(/[\r\n\t`"'「」{}\[\]<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_INDUSTRY_CHARS)
     : '';
-  return { ok: true, req: { texts, languages, industry }, chars };
+  return { ok: true, req: { texts, languages, industry, ...parseDocGuide(body, languages) }, chars };
 }
 
-export function buildTranslatePrompt({ texts, languages: targetLangs, industry }: TranslateRequest): string {
+// 日期、人名的規則只放這次要翻的語言那幾行，指令短一點（每一批都會送，字數就是費用）
+const DATE_RULE: Record<string, string> = {
+  越南文: '越南文改成「日/月/年」（例：2026/12/19 → 19/12/2026；11/3～11/30 → 3/11～30/11）。',
+  印尼文: '印尼文改成「日/月/年」（例：2026/12/19 → 19/12/2026；11/3～11/30 → 3/11～30/11）。',
+  泰文: '泰文改成「日/月/年」，年份用西元，不要換成佛曆（例：2026/12/19 → 19/12/2026）。',
+  英文: '英文用英文月份避免誤讀（例：2026/12/19 → Dec 19, 2026；11/3 → Nov 3）。',
+};
+const ROC_EXAMPLE: Record<string, string> = {
+  越南文: '「115年12月29日」→「ngày 29 tháng 12 năm 2026」，不要只寫「Năm 115」',
+  印尼文: '「115年12月29日」→「29 Desember 2026」',
+  泰文: '「115年12月29日」→「29 ธันวาคม 2026」',
+  英文: '「115年12月29日」→「Dec 29, 2026」',
+};
+const NAME_RULE: Record<string, string> = {
+  越南文: '越南文用漢越音（例：康財華 → Khang Tài Hoa；越南籍員工的名字如 阮氏生 → Nguyễn Thị Sinh）。',
+  印尼文: '印尼文：台灣人名用台灣常見的護照拼法、姓在前（例：王小明 → Wang Hsiao-Ming）；印尼籍員工的中文譯名能看出原名就還原成原名。',
+  英文: '英文：台灣人名用台灣常見的護照拼法、姓在前（例：王小明 → Wang Hsiao-Ming）；外籍員工的中文譯名能看出原名就還原成原名。',
+  泰文: '泰文用泰文字母音譯；泰籍員工的中文譯名能看出原名就還原成原名。',
+};
+const COLLEAGUE: Record<string, string> = { 越南文: 'nhân viên', 印尼文: 'karyawan', 泰文: 'พนักงาน', 英文: 'employee' };
+
+export function dateAndNameRules(languages: readonly string[]): string {
+  const langs = languages.filter(l => DATE_RULE[l]);
+  if (!langs.length) return '';
+  const pick = (m: Record<string, string>) => langs.map(l => `\n         - ${m[l]}`).join('');
+  return `      15. **日期寫法（避免讀者看反）：** 原文是台灣寫法：「11/3」是 11 月 3 日（月在前），「2026/12/19」是年/月/日。${pick(DATE_RULE)}
+         - 民國年要換成西元年（民國年＋1911），例：${langs.map(l => ROC_EXAMPLE[l]).join('；')}。
+         - 除了民國年換算，日期裡的數字不可改變；原文日期本身有誤（例如 11/31）也照原數字寫，不要自行更正。
+      16. **人名與專有名詞：** 人名、公司名、工廠名、地名要寫成讀者看得懂的目標語言文字，不可保留中文字，同一個名字整份文件只用一種寫法；公司、部門名稱的一般用語照意思翻，專有的部分音譯。${pick(NAME_RULE)}
+         - 台灣公司文件裡的「同仁」指公司員工（${langs.map(l => `${l} ${COLLEAGUE[l]}`).join('、')}），不是「同事」。`;
+}
+
+export function buildTranslatePrompt({ texts, languages: targetLangs, industry, glossary, address }: TranslateRequest): string {
   const industryContext = industry ? `。這是一個關於「${industry}」行業的文件，請使用該行業的專業術語進行翻譯` : '';
   return `你是一個專業的翻譯官${industryContext}。
       請將以下文字陣列中的每一項同時翻譯成以下語言：${targetLangs.join('、')}。
@@ -71,12 +160,13 @@ export function buildTranslatePrompt({ texts, languages: targetLangs, industry }
          - Interlock、LOTO、HMI、AUTO、MANUAL、VETO、Human Limits 等術語可依語意保留，但周圍所有中文必須完整翻譯。
          - 若目標語言為印尼文，譯文不得殘留中文字，也禁止出現「jika 不幸 menimbulkan」這類中印混雜內容。
       14. **忠實與精確（極度重要）：**
-         - 數字、金額、日期、時間、百分比、單位（如 °C、kg、mm、V、bar）、型號、料號、電話必須與原文完全一致，不可換算、四捨五入、改寫或省略。
+         - 數字、金額、時間、百分比、單位（如 °C、kg、mm、V、bar）、型號、料號、電話必須與原文完全一致，不可換算、四捨五入、改寫或省略。
          - 「禁止」「不得」「嚴禁」「必須」「應」「可以」等語氣與否定詞要準確翻出，不可弱化、遺漏或顛倒（例如「不得」不可譯成「可以」）。
          - 不可加入原文沒有的內容或說明，也不可省略原文任何部分（括號內文字、條件、例外、步驟編號都要翻）。
-         - 中文人名、公司名、品牌名照原文保留，不要音譯或意譯。
          - 同一批內容中，同一個詞或術語要用同一種譯法。
-
+         - 原文開頭的編號（如 Q1、1.、(一)）和譯文之間要留一個空格（例如 \`Q8 Anh/chị...\`，不要寫成 \`Q8Anh/chị\`）。
+${dateAndNameRules(targetLangs)}
+${docGuideSection({ glossary, address }, targetLangs, 17)}
       待翻譯內容陣列：
       ${JSON.stringify(texts)}`;
 }
@@ -88,7 +178,7 @@ export function buildTranslatePrompt({ texts, languages: targetLangs, industry }
 export const MAX_REVIEW_ITEMS = 50;
 
 export interface ReviewItem { source: string; translation: string }
-export interface ReviewRequest { items: ReviewItem[]; language: string; industry: string }
+export interface ReviewRequest extends Partial<DocGuide> { items: ReviewItem[]; language: string; industry: string }
 
 const cleanIndustry = (v: unknown) => typeof v === 'string'
   ? v.replace(/[\r\n\t`"'「」{}\[\]<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_INDUSTRY_CHARS)
@@ -113,14 +203,14 @@ export function parseReviewRequest(body: any): { ok: true; req: ReviewRequest; c
   const chars = items.reduce((n: number, it: ReviewItem) => n + it.source.length, 0);
   return {
     ok: true,
-    req: { items: items.map((it: ReviewItem) => ({ source: it.source, translation: it.translation })), language: languages[0], industry: cleanIndustry(body.industry) },
+    req: { items: items.map((it: ReviewItem) => ({ source: it.source, translation: it.translation })), language: languages[0], industry: cleanIndustry(body.industry), ...parseDocGuide(body, languages) },
     chars,
   };
 }
 
 export const REVIEW_TYPES = ['漏譯', '譯錯', '數字', '語言', '用詞', '拼字'] as const;
 
-export function buildReviewPrompt({ items, language, industry }: ReviewRequest): string {
+export function buildReviewPrompt({ items, language, industry, glossary, address }: ReviewRequest): string {
   const industryContext = industry ? `，熟悉「${industry}」行業的專業術語` : '';
   const list = items.map((it, i) => ({ i, src: it.source, tgt: it.translation }));
   return `你是嚴謹的翻譯校對員${industryContext}。下面每一筆是中文「原文」(src) 和它的「${language}譯文」(tgt)。
@@ -128,9 +218,11 @@ export function buildReviewPrompt({ items, language, industry }: ReviewRequest):
 1. 漏譯：原文的內容（短詞、括號內文字、條件、否定詞、步驟）在譯文裡不見了。
 2. 譯錯：意思錯誤或相反，特別是「禁止／不得／必須／應／可以」等語氣與否定、主詞與動作對象。
 3. 數字：數字、金額、日期、時間、百分比、單位、型號、電話與原文不一致（例如 80°C 寫成 8°C、每 2 小時寫成每 3 小時）。
-4. 語言：譯文不是${language}、夾雜其他語言，或殘留沒翻的中文。中文人名、公司名、品牌名照原文保留，不算錯。
-5. 用詞：這一批裡同一個術語前後譯法不一致，統一成最正確的那一種。
-6. 拼字：拼錯的字，或拼音文字的字母被空格拆散（例如 P e m o h o n）。
+   日期要用${language}讀者不會看反的寫法：越南文、印尼文、泰文是「日/月/年」（台灣原文 11/3 是 11 月 3 日 → 3/11），英文用英文月份；民國年（如 115年）要換成西元年（2026），只寫 115 算錯。
+4. 語言：譯文不是${language}、夾雜其他語言，或殘留沒翻的中文（人名、公司名也要寫成${language}讀者看得懂的文字；譯名後面括號附原文中文不算錯）。
+5. 用詞：同一個人名、術語前後寫法不一致，或沒照下面的對照表；第二人稱稱呼沒照指定的寫法；「同仁」譯成「同事」（應該是員工）。
+6. 拼字：拼錯的字、拼音文字的字母被空格拆散（例如 P e m o h o n），或編號和譯文黏在一起（例如 Q8Anh/chị 應為 Q8 Anh/chị）。
+${docGuideSection({ glossary, address }, [language], 7).replace(/^\n      /, '').replace(/\n      /g, '\n')}
 不算錯、不要改：措辭風格、同義詞、語序等「可以更好」但意思正確的地方。沒有錯就不要列。
 
 修正規則：
@@ -144,4 +236,54 @@ export function buildReviewPrompt({ items, language, industry }: ReviewRequest):
 
 待校對內容：
 ${JSON.stringify(list)}`;
+}
+
+// ─── 對照表（第一步）──────────────────────────────────────────────────────
+// 翻譯前先把整份文件（分段）送一次，請模型列出人名、專有名詞與反覆出現的用語，
+// 並為每種目標語言決定一個固定譯名；越南文等需要時也決定整份文件的第二人稱稱呼。
+export const MAX_GLOSSARY_TEXTS = 400;
+export const MAX_GLOSSARY_TERMS = 40;
+
+export interface GlossaryRequest { texts: string[]; languages: string[]; industry: string }
+
+export function parseGlossaryRequest(body: any): { ok: true; req: GlossaryRequest; chars: number } | { ok: false; message: string } {
+  const texts = body?.texts, languages = body?.languages;
+  if (!Array.isArray(texts) || !texts.length || texts.length > MAX_GLOSSARY_TEXTS || !texts.every((t: unknown) => typeof t === 'string')) {
+    return { ok: false, message: '無效的請求內容（texts）' };
+  }
+  const chars = texts.reduce((n: number, t: string) => n + t.length, 0);
+  if (chars > MAX_CHARS_PER_CALL) return { ok: false, message: '文本內容過長，超過系統單次處理限制。' };
+  if (!Array.isArray(languages) || !languages.length || languages.length > TARGET_LANGUAGES.length
+      || new Set(languages).size !== languages.length
+      || !languages.every((l: unknown) => (TARGET_LANGUAGES as readonly unknown[]).includes(l) && l !== '繁體中文')) {
+    return { ok: false, message: '無效的請求內容（languages）' };
+  }
+  return { ok: true, req: { texts, languages, industry: cleanIndustry(body.industry) }, chars };
+}
+
+export function buildGlossaryPrompt({ texts, languages, industry }: GlossaryRequest): string {
+  const industryContext = industry ? `（「${industry}」行業）` : '';
+  const trShape = languages.map(l => `"${l}":"譯名"`).join(',');
+  const addressLangs = languages.filter(l => l === '越南文' || l === '泰文');
+  const addressPart = addressLangs.length
+    ? `
+3. 第二人稱稱呼：如果文件裡有對讀者或受訪者說話的「你、您」，依對方的性別、身分決定整份文件統一用哪個稱呼：${addressLangs.map(l => l === '越南文' ? '越南文從 anh、chị、em、bạn 選一個（看不出性別用 anh/chị）' : '泰文用 คุณ').join('；')}。沒有第二人稱就不用填。`
+    : '';
+  return `你是專業的文件翻譯統籌${industryContext}。下面是一份中文文件的全部段落（依出現順序）。在正式翻譯成 ${languages.join('、')} 之前，請先整理「整份文件都要統一譯法」的對照表：
+1. 列出文件裡的專有名詞：人名、公司名、工廠名、部門或單位的專名、地名、品牌。人名一定要列，即使只出現一次。
+2. 列出出現兩次以上、容易前後譯得不一樣的用語或職稱（例如「同仁」「單位主管」「陪同人員」）。最多 ${MAX_GLOSSARY_TERMS} 條，專有名詞優先。
+${addressPart}
+譯名規則：
+- 越南文：人名用漢越音（例：康財華 → Khang Tài Hoa；越南籍員工的中文譯名還原成越南原名，如 阮氏生 → Nguyễn Thị Sinh）。
+- 印尼文、英文：台灣人名用台灣常見的護照拼法、姓在前（例：王小明 → Wang Hsiao-Ming）；印尼籍員工的中文譯名能看出原名就還原。
+- 泰文：用泰文字母音譯；泰籍員工的中文譯名能看出原名就還原。
+- 公司、工廠、部門：一般用語照意思翻，專有部分照上面的方式音譯。
+- 「同仁」在台灣公司文件指員工（越南文 nhân viên、印尼文 karyawan、泰文 พนักงาน、英文 employee），不是同事。
+- 譯名只寫目標語言文字，不要附中文、不要加說明。zh 要跟原文的寫法一字不差。
+
+只回傳 JSON：{"terms":[{"zh":"原文","type":"人名|公司|地名|用語","tr":{${trShape}}}],"address":{"越南文":"稱呼"}}
+沒有要列的就回傳 {"terms":[],"address":{}}。
+
+文件段落：
+${JSON.stringify(texts)}`;
 }

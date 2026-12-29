@@ -114,6 +114,25 @@ async function runDocx(mode?: ContentMode) {
   return { name: out.name, xml: (await zip.file('word/document.xml')!.async('text')) };
 }
 
+describe('processDocx：原文與譯文之間、對照表', () => {
+  it('換行前留一個空白，複製文字時原文和譯文不會黏在一起', async () => {
+    const { xml } = await runDocx();
+    expect(xml).toContain('<w:t>廠商</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t><w:br/></w:r>');
+    expect(xml).not.toMatch(/廠商<\/w:t><\/w:r><w:r><w:br\/>/);
+  });
+
+  it('開始翻譯前把整份文件（依順序、只有要翻的段落）交給 prepareDocument 一次', async () => {
+    const seen: string[][] = [];
+    const batch = Object.assign((texts: string[], langs: string[]) => fakeTranslate(texts, langs), {
+      prepareDocument: async (texts: string[]) => { seen.push(texts.map(t => t.replace(/\[\/?f\d+\]/g, ''))); },
+    });
+    const file = docxFile(await buildDocx(), '說明.docx');
+    await processDocx(file, ['越南文'], '', batch, noop, notCancelled, 'combined');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual(['品質政策', '重要：請戴安全帽', '廠商']);
+  });
+});
+
 describe('processDocx：原文＋譯文 / 只留譯文', () => {
   it('沒指定時維持原本的雙語輸出', async () => {
     const { xml } = await runDocx();

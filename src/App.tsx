@@ -38,7 +38,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { UpgradeModal } from './components/UpgradeModal';
 import { DeletedModal } from './components/DeletedModal';
 import { UserProfile } from './types';
-import { useTranslation, setTranslationJob, setTranslationReview } from './hooks/useTranslation';
+import { useTranslation, setTranslationJob, setTranslationReview, startDocumentGlossary } from './hooks/useTranslation';
 import { api, errorMessage, type Credit } from './utils/api';
 import { inspectFile, type Preflight } from './utils/filePreflight';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
@@ -780,6 +780,7 @@ export default function App() {
           if (r.data.reused) setStatusMessage(`正在處理第 ${i + 1} / ${filesToProcess.length} 份文件: ${currentFile.name}（12 小時內重試，不再扣額度）`);
           if (r.data.enabled) setCredit(prev => ({ ...(prev as Credit), ...r.data } as Credit));
           setTranslationJob(jobId);
+          startDocumentGlossary();   // 每份檔案各自整理人名與專有名詞對照表
 
           let results: { blob: Blob, name: string }[] = [];
           switch (extension) {
