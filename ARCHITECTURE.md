@@ -164,7 +164,14 @@ npm run dev        # 只改畫面、要即時更新時用：http://localhost:517
 雙語 Word 輸出時，每段譯文外面包一組隱藏書籤 `_YCT_<語言>_<原文指紋>`（`src/utils/docxUpdate.ts`）。
 客戶改了某段中文再上傳：指紋對不上的段落拿掉舊譯文重翻，其他段落原樣保留，畫面列出重翻了哪幾段。
 已購買額度的帳號、要重翻的字數在 `UPDATE_FREE_CHARS`（預設 3,000）以內：不扣額度（每 24 小時最多 20 次）。
-「只留譯文」的輸出沒有中文可改，不適用；Excel、PowerPoint 還沒有做。
+「只留譯文」的輸出沒有中文可改，不適用。
+
+### Excel、PowerPoint 更新翻譯
+
+同樣是「原文＋換行＋譯文」放在同一格／同一段（`src/utils/updatePlan.ts`）。輸出時另外存一份紀錄（原文指紋、整段譯文）：
+Excel 放在隱藏的工作表 `_YCT`，PowerPoint 放在檔案裡的自訂 XML 部件。再上傳時，一格／一段的結尾是紀錄裡的譯文，前面就是原文，
+指紋對不上的才重翻。沒有紀錄的舊版輸出改用 `match` 請模型比對。PowerPoint「另加譯文頁」的輸出再上傳時會提醒改用中文原檔重翻
+（譯文頁的投影片名稱是「移件翻譯文頁」）。
 
 想看每個人的每日用量：D1 → 你的資料庫 → Console，輸入
 `SELECT * FROM api_usage ORDER BY day DESC, n DESC LIMIT 50;`
@@ -212,6 +219,7 @@ src/index.css                    樣式
 src/hooks/useTranslation.ts      呼叫 /api/translate、分批、標籤修復
 src/utils/documentProcessors.ts  各種檔案格式的處理
 src/utils/docxUpdate.ts          Word 更新翻譯（書籤指紋、舊版輸出辨識）
+src/utils/updatePlan.ts          Excel、PowerPoint 更新翻譯（紀錄、比對）
 src/utils/__tests__/             自動測試
 src/components/                  登入、管理員、歷史紀錄等視窗
 src/firebase.ts                  Firebase 初始化

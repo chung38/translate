@@ -5,6 +5,7 @@
 // - 字數是估計值，給後端先擋掉太大的免費試用檔案（真正的上限後端每次呼叫都會再算）。
 import JSZip from 'jszip';
 import { planDocxUpdate, type DocxUpdatePlan } from './docxUpdate';
+import { parsePptxStoreXml, planTextsUpdate, pptxParagraphText, PPTX_STORE_NS, storeFromEntries, XLSX_STORE_SHEET } from './updatePlan';
 
 export type Preflight =
   | { ok: true; hash: string; chars: number; update?: DocxUpdatePlan }
@@ -69,7 +70,76 @@ async function inspectOffice(data: ArrayBuffer, ext: string): Promise<{ chars: n
     // 移件翻翻過的 Word（客戶改了中文再上傳）：算出要重翻的字數
     if (ext === 'docx' && entry.name === 'word/document.xml') update = planDocxUpdate(xml) ?? undefined;
   }
+  // 移件翻翻過的 Excel、簡報：一樣先算出要重翻的字數（src/utils/updatePlan.ts）
+  if (ext === 'xlsx') update = await planXlsxFile(zip);
+  if (ext === 'pptx') update = await planPptxFile(zip);
   return { chars, ...(update ? { update } : {}) };
+}
+
+const readZipText = async (zip: JSZip, name: string) => (zip.file(name) ? await zip.file(name)!.async('string') : null);
+
+// Excel：共用字串表裡每一筆就是一格的文字；紀錄在隱藏的「_YCT」工作表
+async function planXlsxFile(zip: JSZip): Promise<DocxUpdatePlan | undefined> {
+  const shared = await readZipText(zip, 'xl/sharedStrings.xml');
+  const strings = shared
+    ? [...shared.matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m => [...m[1].matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map(t => decodeXml(t[1])).join(''))
+    : [];
+  const inline = [];
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir || !/^xl\/worksheets\/[^/]+\.xml$/.test(entry.name)) continue;
+    const xml = await entry.async('string');
+    for (const m of xml.matchAll(/<is>([\s\S]*?)<\/is>/g)) inline.push([...m[1].matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map(t => decodeXml(t[1])).join(''));
+  }
+  // 找紀錄表
+  let entries: [string, string][] = [];
+  const book = await readZipText(zip, 'xl/workbook.xml');
+  const rels = await readZipText(zip, 'xl/_rels/workbook.xml.rels');
+  const sheet = book?.match(new RegExp(`<sheet\\b[^>]*name="${XLSX_STORE_SHEET}"[^>]*/>`))?.[0];
+  const rid = sheet?.match(/r:id="([^"]+)"/)?.[1];
+  const target = rid && rels?.match(new RegExp(`<Relationship\\b[^>]*Id="${rid}"[^>]*/>`))?.[0]?.match(/Target="([^"]+)"/)?.[1];
+  if (target) {
+    const path = target.startsWith('/') ? target.slice(1) : `xl/${target.replace(/^\.\//, '')}`;
+    const xml = await readZipText(zip, path);
+    if (xml) {
+      const cellText = (c: string) => {
+        const v = c.match(/<v>([^<]*)<\/v>/)?.[1];
+        if (/t="s"/.test(c) && v !== undefined) return strings[Number(v)] ?? '';
+        const is = c.match(/<is>([\s\S]*?)<\/is>/)?.[1];
+        if (is) return [...is.matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map(t => decodeXml(t[1])).join('');
+        return v !== undefined ? decodeXml(v) : '';
+      };
+      for (const row of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+        const cells = [...row[1].matchAll(/<c\b[^>]*?(?:\/>|>[\s\S]*?<\/c>)/g)].map(c => c[0]);
+        const a = cells.find(c => /r="A\d+"/.test(c));
+        const b = cells.find(c => /r="B\d+"/.test(c));
+        if (a && b) entries.push([cellText(a), cellText(b)]);
+      }
+    }
+  }
+  const plan = planTextsUpdate([...strings, ...inline], entries.length ? storeFromEntries(entries) : null);
+  return plan ? { marked: plan.marked, changedChars: plan.changedChars, checkChars: plan.checkChars } : undefined;
+}
+
+// 簡報：每一段的文字；紀錄在自訂 XML 部件
+async function planPptxFile(zip: JSZip): Promise<DocxUpdatePlan | undefined> {
+  const texts: string[] = [];
+  let entries: [string, string][] = [];
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir) continue;
+    if (/^customXml\/item\d+\.xml$/.test(entry.name)) {
+      const xml = await entry.async('string');
+      if (xml.includes(PPTX_STORE_NS)) entries = parsePptxStoreXml(xml);
+      continue;
+    }
+    if (!/^ppt\/(slides\/slide\d+|notesSlides\/notesSlide\d+|diagrams\/data\d+|charts\/chart\d+)\.xml$/.test(entry.name)) continue;
+    const xml = await entry.async('string');
+    for (const p of xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g) || []) {
+      const t = pptxParagraphText(p).text;
+      if (t.trim()) texts.push(t);
+    }
+  }
+  const plan = planTextsUpdate(texts, entries.length ? storeFromEntries(entries) : null);
+  return plan ? { marked: plan.marked, changedChars: plan.changedChars, checkChars: plan.checkChars } : undefined;
 }
 
 // PDF 用 pdf.js 讀（可換成假的，給測試用）

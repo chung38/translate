@@ -798,13 +798,15 @@ export default function App() {
                 (rep) => setUpdateReports(prev => [...prev, { ...rep, file: currentFile.name, free: freeUpdate }]));
               break;
             case 'xlsx':
-              results = await processExcel(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode);
+              results = await processExcel(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode,
+                (rep) => setUpdateReports(prev => [...prev, { ...rep, file: currentFile.name, free: freeUpdate }]));
               break;
             case 'pdf':
               results = await processPdf(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pdfLayoutMode);
               break;
             case 'pptx':
-              results = await processPptx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pptxLayoutMode);
+              results = await processPptx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pptxLayoutMode,
+                (rep) => setUpdateReports(prev => [...prev, { ...rep, file: currentFile.name, free: freeUpdate }]));
               break;
             default:
               console.warn(`不支援的檔案格式: ${currentFile.name}`);
@@ -1065,17 +1067,17 @@ export default function App() {
                     <div key={k} className={k ? 'mt-2' : ''}>
                       <p className="font-bold">「{u.file}」是移件翻翻過的檔案，已更新翻譯{u.free ? '（這次沒有扣額度）' : ''}</p>
                       {u.checkFailed ? (
-                        <p>這份是舊版翻出來的檔案，這次沒能比對出哪些段落改過，所以舊譯文都沒動。請稍後再試一次。</p>
+                        <p>這份檔案沒有更新紀錄，這次沒能比對出哪些地方改過，所以舊譯文都沒動。請稍後再試一次。</p>
                       ) : u.changed.length ? (
                         <>
-                          <p>重翻了 {u.changed.length} 段改過的中文，其他 {u.unchanged} 段保留原本的譯文：</p>
+                          <p>重翻了 {u.changed.length} 處改過的中文，其他 {u.unchanged} 處保留原本的譯文：</p>
                           <ul className="list-disc pl-4 space-y-0.5">
                             {u.changed.slice(0, 10).map((c, i) => <li key={i}>{c}</li>)}
                           </ul>
-                          {u.changed.length > 10 && <p className="mt-1">…等共 {u.changed.length} 段</p>}
+                          {u.changed.length > 10 && <p className="mt-1">…等共 {u.changed.length} 處</p>}
                         </>
                       ) : (
-                        <p>沒有找到改過的中文，{u.unchanged} 段原本的譯文都保留。新加的中文段落會照常翻譯。</p>
+                        <p>沒有找到改過的中文，{u.unchanged} 處原本的譯文都保留。新加的中文會照常翻譯。</p>
                       )}
                     </div>
                   ))}

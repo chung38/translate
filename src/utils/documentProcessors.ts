@@ -1,4 +1,5 @@
 import { applyLegacyChanges, docxSourceText, findLegacyPairs, markDocxTranslation, maxBookmarkId, refreshMarkedParagraphs, sourceFingerprint, stripYctAttrs, type LegacyPair } from './docxUpdate';
+import { matchTail, normNewlines, pptxLegacySplit, pptxParagraphText, PPTX_TRANSLATED_SLIDE_NAME, readPptxStore, splitLegacy, storeFromEntries, stripPptxTail, uniqueEntries, writePptxStore, XLSX_STORE_SHEET, type UpdateStore } from './updatePlan';
 import React from 'react';
 import type { Worksheet } from 'exceljs';
 import { fitWorksheet, isSymbolFont, setCellAlignment, splitSymbolRuns, symbolCharsOf, type MeasureText } from './excelFit';
@@ -1754,6 +1755,131 @@ const measureExcelText: MeasureText = (text, size, font, bold) => {
   return (w100 / 100) * size;
 };
 
+// ─── Excel 更新翻譯 ─────────────────────────────────────────────────────────
+/** 一格的文字（字串、多格式文字、公式結果） */
+const excelCellText = (value: any): string => {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    if (Array.isArray(value.richText)) return value.richText.map((r: any) => r.text || '').join('');
+    if (typeof value.result === 'string') return value.result;
+  }
+  return '';
+};
+
+/** 舊版輸出：多格式文字裡，從某一段「換行開頭」的文字起是外文、前面是中文 → 拆開 */
+const excelLegacySplit = (value: any): { source: string; translation: string; sourceLen: number } | null => {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.richText)) return null;
+  let offset = 0;
+  const starts = new Set<number>();
+  for (const r of value.richText) {
+    const t = normNewlines(r.text || '');
+    if (t.startsWith('\n')) starts.add(offset);
+    offset += t.length;
+  }
+  const text = normNewlines(excelCellText(value));
+  for (const i of [...starts].sort((a, b) => a - b)) {
+    if (i === 0) continue;
+    const p = splitLegacy(text.slice(0, i) + text.slice(i));   // 從這個位置拆
+    if (p && normNewlines(text.slice(0, i)).trim() === p.source) return { ...p, sourceLen: i };
+  }
+  return null;
+};
+
+type ExcelStrip = Map<string, Map<string, number>>;   // 工作表 → 格子 → 原文留幾個字
+
+export interface ExcelUpdatePlan {
+  updateMode: boolean;
+  strip: ExcelStrip;              // 要拿掉舊譯文的格子
+  carried: [string, string][];    // 沒改的格子，紀錄沿用
+  report: DocxUpdateReport | null;
+}
+
+export async function planExcelUpdate(workbook: any, translateBatch: TranslateBatchFn, industry: string): Promise<ExcelUpdatePlan> {
+  const strip: ExcelStrip = new Map();
+  const carried: [string, string][] = [];
+  const storeSheet = workbook.getWorksheet(XLSX_STORE_SHEET);
+  let store: UpdateStore | null = null;
+  if (storeSheet) {
+    const entries: [string, string][] = [];
+    storeSheet.eachRow((row: any) => {
+      const fp = excelCellText(row.getCell(1).value) || String(row.getCell(1).value ?? '');
+      const tail = excelCellText(row.getCell(2).value);
+      if (fp && tail) entries.push([fp, tail]);
+    });
+    store = storeFromEntries(entries);
+  }
+  const addStrip = (sheet: string, address: string, n: number) => {
+    if (!strip.has(sheet)) strip.set(sheet, new Map());
+    strip.get(sheet)!.set(address, n);
+  };
+
+  const changed: string[] = [];
+  let unchanged = 0;
+  type Pair = { sheet: string; address: string; source: string; translation: string; sourceLen: number };
+  const pairs: Pair[] = [];
+  for (const ws of workbook.worksheets) {
+    if (ws.name === XLSX_STORE_SHEET) continue;
+    ws.eachRow((row: any) => row.eachCell((cell: any) => {
+      const text = excelCellText(cell.value);
+      if (!text.includes('\n')) return;
+      const m = matchTail(text, store);
+      if (m) {
+        if (m.same) { unchanged++; carried.push([sourceFingerprint(m.source), m.tail]); }
+        else { addStrip(ws.name, cell.address, m.source.length); if (m.source.trim()) changed.push(m.source.trim().slice(0, 60)); }
+        return;
+      }
+      if (store) return;   // 有紀錄的檔案：對不上紀錄的格子當成一般格子
+      const lp = excelLegacySplit(cell.value);
+      if (lp) pairs.push({ sheet: ws.name, address: cell.address, ...lp });
+    }));
+  }
+  if (unchanged || changed.length) {
+    return { updateMode: true, strip, carried, report: { kind: 'marked', unchanged, changed } };
+  }
+  if (pairs.length < 3) return { updateMode: false, strip, carried, report: null };
+  // 舊版輸出：請模型比對
+  const verdict = translateBatch.checkPairs
+    ? await translateBatch.checkPairs(pairs.map(p => ({ source: p.source, translation: p.translation })), industry)
+    : null;
+  const changedPairs = verdict ? pairs.filter((_, i) => verdict[i]) : [];
+  for (const p of changedPairs) addStrip(p.sheet, p.address, p.sourceLen);
+  return {
+    updateMode: true, strip, carried,
+    report: {
+      kind: 'legacy',
+      unchanged: pairs.length - changedPairs.length,
+      changed: changedPairs.map(p => p.source.slice(0, 60)),
+      ...(verdict ? {} : { checkFailed: true }),
+    },
+  };
+}
+
+/** 拿掉這些格子的舊譯文，只留前面的原文（原文的格式照舊） */
+export function applyExcelUpdate(workbook: any, strip: ExcelStrip) {
+  if (!strip.size) return;
+  for (const ws of workbook.worksheets) {
+    const cells = strip.get(ws.name);
+    if (!cells) continue;
+    for (const [address, keep] of cells) {
+      const cell = ws.getCell(address);
+      const value = cell.value;
+      if (value && typeof value === 'object' && Array.isArray(value.richText)) {
+        const runs: any[] = [];
+        let left = keep;
+        for (const r of value.richText) {
+          if (left <= 0) break;
+          const t = normNewlines(r.text || '');
+          runs.push({ ...r, text: t.slice(0, left) });
+          left -= t.length;
+        }
+        cell.value = runs.length ? { richText: runs.filter(r => r.text) } : '';
+      } else {
+        cell.value = normNewlines(excelCellText(value)).slice(0, keep);
+      }
+    }
+  }
+}
+
 export const processExcel = async (
   file: File, 
   targetLanguages: string[],
@@ -1763,7 +1889,9 @@ export const processExcel = async (
   isCancelledRef: React.MutableRefObject<boolean>,
   outputMode: 'combined' | 'separate' = 'combined',
   // 輸出內容：原文＋譯文（預設），或只留譯文
-  contentMode: ContentMode = 'bilingual'
+  contentMode: ContentMode = 'bilingual',
+  // 這份是移件翻翻過的檔案（客戶改了中文再上傳）：回報哪些格子重翻了
+  onUpdate?: (report: DocxUpdateReport) => void
 ) => {
   updateProgress(10, 'processing');
   const translationOnly = contentMode === 'translation-only';
@@ -1787,6 +1915,11 @@ export const processExcel = async (
   }
   // 同一段文字在整個活頁簿只翻一次，譯法一致
   const translationMemo = new Map<string, Record<string, string>>();
+
+  // ── 更新翻譯：認出「移件翻翻過、客戶改了中文」的格子（src/utils/updatePlan.ts）──
+  const xu = await planExcelUpdate(workbook, translateBatch as TranslateBatchFn, industry);
+  if (xu.report) onUpdate?.(xu.report);
+  applyExcelUpdate(workbook, xu.strip);
   
   const totalWorksheets = workbook.worksheets.length;
   let processedWorksheets = 0;
@@ -1807,6 +1940,7 @@ export const processExcel = async (
 
   for (const worksheet of workbook.worksheets) {
     if (isCancelledRef.current) throw new Error('Cancelled');
+    if (worksheet.name === XLSX_STORE_SHEET) { processedWorksheets++; continue; }
     const sheetWrap = new Map<string, boolean>();
     originalWrap[worksheet.name] = sheetWrap;
     
@@ -1878,8 +2012,9 @@ export const processExcel = async (
     // 已經含有目標語言的儲存格不會送 API，結果以 儲存格座標 對應而非陣列位置
     // 以「這一格」為準；左右緊鄰、整格沒有中文的格子才算它的譯文（見 excelCellScopes）
     const cellScopes = excelCellScopes(textsToTranslate);
+    // 更新翻譯：譯文都在同一格裡，只看這一格（改過的格子不會因為隔壁有外文就被跳過）
     const scopesOf = (t: { row: number; col: number; text: string }) =>
-      cellScopes.get(`${t.row}:${t.col}`) || [t.text];
+      xu.updateMode ? [t.text] : cellScopes.get(`${t.row}:${t.col}`) || [t.text];
 
     const translationsById = await translateItemsByLanguage(
       textsToTranslate.map(t => ({ id: `${t.row}:${t.col}`, text: t.text, scopeTexts: scopesOf(t) })),
@@ -1924,11 +2059,15 @@ export const processExcel = async (
   for (const langs of langGroups) {
     const newWorkbook = new ExcelJS.Workbook();
     await newWorkbook.xlsx.load(originalBuffer.slice(0));
+    applyExcelUpdate(newWorkbook, xu.strip);
 
     const translatedCells: Record<string, Set<string>> = {};
     const translatedFrom: Record<string, Map<string, number>> = {};
+    // 這次輸出的更新紀錄：沒改的格子沿用，重翻的格子記新的
+    const storeEntries: [string, string][] = [...xu.carried];
 
     for (const worksheet of newWorkbook.worksheets) {
+      if (worksheet.name === XLSX_STORE_SHEET) continue;
       worksheet.eachRow((row, rowNumber) => {
         row.eachCell((cell, colNumber) => {
           if (cell.type === 1) return;
@@ -2042,6 +2181,12 @@ export const processExcel = async (
                 return rt;
               });
               cell.value = { richText: cleanedRichText };
+              // 記下這一格的原文指紋和譯文，之後客戶改了中文再上傳才認得出來
+              if (!translationOnly && cleanedRichText.length > originalRunCount) {
+                const source = cleanedRichText.slice(0, originalRunCount).map(r => r.text).join('');
+                const tail = normNewlines(cleanedRichText.slice(originalRunCount).map(r => r.text).join(''));
+                if (source.trim() && tail.startsWith('\n')) storeEntries.push([sourceFingerprint(source), tail]);
+              }
 
               if (!translatedCells[worksheet.name]) translatedCells[worksheet.name] = new Set();
               translatedCells[worksheet.name].add(cell.address);
@@ -2072,6 +2217,18 @@ export const processExcel = async (
           console.warn(`工作表「${worksheet.name}」自動調整列高失敗，保留原本大小`, fitErr);
         }
       }
+    }
+
+    // 更新紀錄放在隱藏的工作表（Excel、LibreOffice 存檔都會保留）
+    const oldStore = newWorkbook.getWorksheet(XLSX_STORE_SHEET);
+    if (oldStore) newWorkbook.removeWorksheet(oldStore.id);
+    const entries = uniqueEntries(storeEntries);
+    if (entries.length) {
+      const ws = newWorkbook.addWorksheet(XLSX_STORE_SHEET, { state: 'veryHidden' });
+      entries.forEach(([fp, tail], i) => {
+        ws.getCell(i + 1, 1).value = fp;
+        ws.getCell(i + 1, 2).value = tail;
+      });
     }
 
     let buffer: ArrayBuffer | Uint8Array = await newWorkbook.xlsx.writeBuffer() as ArrayBuffer;
@@ -2868,7 +3025,9 @@ export const processPptx = async (
   isCancelledRef: React.MutableRefObject<boolean>,
   outputMode: 'combined' | 'separate' = 'combined',
   // 版面模式：由畫面上的選項傳入，沒傳就沿用 PPTX_LAYOUT.mode
-  layoutMode: PptxLayoutMode = PPTX_LAYOUT.mode
+  layoutMode: PptxLayoutMode = PPTX_LAYOUT.mode,
+  // 這份是移件翻翻過的檔案（客戶改了中文再上傳）：回報哪些段落重翻了
+  onUpdate?: (report: DocxUpdateReport) => void
 ) => {
   updateProgress(10, 'processing');
   
@@ -2906,9 +3065,80 @@ export const processPptx = async (
 
   const P_RE = /<a:p\b[^>]*>[\s\S]*?<\/a:p>/;
 
+  // ── 更新翻譯：認出「移件翻翻過、客戶改了中文」的段落（src/utils/updatePlan.ts）──
+  const prepared: Record<string, string> = {};
+  for (const slideFile of slideFiles) {
+    const content = await loadedZip.file(slideFile)?.async('text');
+    if (!content) continue;
+    if (/^ppt\/slides\//.test(slideFile) && content.includes(`name="${PPTX_TRANSLATED_SLIDE_NAME}"`)) {
+      throw new Error('這份簡報是用「另加譯文頁」翻出來的，目前還不能只更新改過的地方。請用改好的中文原檔重新翻譯。');
+    }
+    prepared[slideFile] = content;
+  }
+  const storeEntries = await readPptxStore(loadedZip);
+  const store: UpdateStore | null = storeEntries ? storeFromEntries(storeEntries) : null;
+  const carried: [string, string][] = [];
+  const updatedIds = new Set<string>();      // 拿掉舊譯文、要重翻的段落
+  const touchedByUpdate = new Set<string>(); // 有段落被拿掉舊譯文的部件
+  const markedReport: DocxUpdateReport = { kind: 'marked', unchanged: 0, changed: [] };
+  type PptxPair = { slide: string; index: number; source: string; translation: string; offset: number };
+  const legacyPairs: PptxPair[] = [];
+  for (const slideFile of Object.keys(prepared)) {
+    let index = 0;
+    prepared[slideFile] = prepared[slideFile].replace(new RegExp(P_RE.source, 'g'), (pBlock) => {
+      const i = index++;
+      if (!pBlock.includes('<a:br')) return pBlock;
+      const { text } = pptxParagraphText(pBlock);
+      const m = matchTail(text, store);
+      if (m) {
+        if (m.same) { markedReport.unchanged++; carried.push([sourceFingerprint(m.source), m.tail]); return pBlock; }
+        if (m.source.trim()) markedReport.changed.push(m.source.trim().slice(0, 60));
+        updatedIds.add(`${slideFile}_${i}`);
+        touchedByUpdate.add(slideFile);
+        return stripPptxTail(pBlock, m.source.length);
+      }
+      if (!store) {
+        const lp = pptxLegacySplit(pBlock);
+        if (lp) legacyPairs.push({ slide: slideFile, index: i, ...lp });
+      }
+      return pBlock;
+    });
+  }
+  let updateMode = markedReport.unchanged > 0 || markedReport.changed.length > 0;
+  if (updateMode) onUpdate?.(markedReport);
+  else if (legacyPairs.length >= 3) {
+    // 舊版輸出（或用 LibreOffice 存過、紀錄不見了）：請模型比對，對不上的才重翻
+    updateMode = true;
+    const check = (translateBatch as TranslateBatchFn).checkPairs;
+    const verdict = check ? await check(legacyPairs.map(p => ({ source: p.source, translation: p.translation })), industry) : null;
+    const changedPairs = verdict ? legacyPairs.filter((_, k) => verdict[k]) : [];
+    const bySlide = new Map<string, Map<number, number>>();
+    for (const p of changedPairs) {
+      if (!bySlide.has(p.slide)) bySlide.set(p.slide, new Map());
+      bySlide.get(p.slide)!.set(p.index, p.offset);
+    }
+    for (const [slideFile, idx] of bySlide) {
+      let index = 0;
+      prepared[slideFile] = prepared[slideFile].replace(new RegExp(P_RE.source, 'g'), (pBlock) => {
+        const i = index++;
+        const offset = idx.get(i);
+        if (offset === undefined) return pBlock;
+        updatedIds.add(`${slideFile}_${i}`);
+        touchedByUpdate.add(slideFile);
+        return stripPptxTail(pBlock, offset);
+      });
+    }
+    onUpdate?.({
+      kind: 'legacy',
+      unchanged: legacyPairs.length - changedPairs.length,
+      changed: changedPairs.map(p => p.source.slice(0, 60)),
+      ...(verdict ? {} : { checkFailed: true }),
+    });
+  }
+
   for (const slideFile of slideFiles) {
     if (isCancelledRef.current) throw new Error('Cancelled');
-    const content = await loadedZip.file(slideFile)?.async('text');
+    const content = prepared[slideFile];
     if (!content) continue;
     slideContents[slideFile] = content;
 
@@ -2948,7 +3178,10 @@ export const processPptx = async (
         slide: slideFile,
         id: `${slideFile}_${index}`,
         text: taggedText,
-        scopeText: spanAt(bodySpans, m.index)?.text || runs.map(r => r.text).join(''),
+        // 更新翻譯：譯文都在同一段裡，只看這一段（同一個方塊裡別段有譯文也不影響）
+        scopeText: updateMode
+          ? runs.map(r => r.text).join('')
+          : spanAt(bodySpans, m.index)?.text || runs.map(r => r.text).join(''),
         inTable: !!spanAt(tableSpans, m.index),
         runs,
       };
@@ -2976,6 +3209,8 @@ export const processPptx = async (
     const loadedZip = await zip.loadAsync(file);
 
     const duplicateMode = layoutMode === 'duplicate-slide';
+    // 這次輸出的更新紀錄：沒改的段落沿用，重翻的段落記新的（只有同頁對照才有）
+    const outEntries: [string, string][] = [...carried];
 
     // 依 slideFile 產生譯文版內容；replaceMode=true 代表「取代原文」（延伸頁用）
     const buildContent = (slideFile: string, replaceMode: boolean): string | null => {
@@ -3050,9 +3285,15 @@ export const processPptx = async (
         if (replaceMode) return replaceRunsInPptxParagraph(pBlock, appendedRuns);
 
         // 表格列高是被文字撐開的，沒有 autofit 可用，所以原文也要一起縮
-        const base = currentItem.inTable
+        // （更新翻譯重翻的段落，原文上次已經縮過，不要再縮一次）
+        const base = currentItem.inTable && !updatedIds.has(currentItem.id)
           ? scaleParagraphFontSizes(pBlock, PPTX_LAYOUT.tableOriginalScale)
           : pBlock;
+
+        // 記下這一段的原文指紋和譯文，之後客戶改了中文再上傳才認得出來
+        const source = pptxParagraphText(pBlock).text;
+        const tail = pptxParagraphText(`<a:p>${appendedRuns}</a:p>`).text;
+        if (source.trim() && tail.startsWith('\n')) outEntries.push([sourceFingerprint(source), tail]);
 
         return insertRunsIntoPptxParagraph(base, appendedRuns);
       });
@@ -3081,16 +3322,21 @@ export const processPptx = async (
       // 原稿頁完全不動，只在後面插入譯文頁
       const slidesInOrder = slideFiles.filter(f => /^ppt\/slides\/slide\d+\.xml$/.test(f));
       await insertTranslatedSlides(loadedZip, slidesInOrder, (path) => {
-        const built = buildContent(path, true);
+        let built = buildContent(path, true);
         if (built !== null && !isWellFormedXml(built)) {
           console.error(`[pptx] ${path} 產出的 XML 不合法，已略過這一頁的延伸頁`);
           return null;
+        }
+        // 譯文頁標上名稱：之後這份再上傳時認得出來
+        if (built !== null && /^ppt\/slides\//.test(path)) {
+          built = built.replace(/<p:cSld\b([^>]*)>/, (_m, attrs: string) =>
+            `<p:cSld${attrs.replace(/\s+name="[^"]*"/, '')} name="${PPTX_TRANSLATED_SLIDE_NAME}">`);
         }
         return built;
       });
     } else {
       for (const slideFile of slideFiles) {
-        const content = buildContent(slideFile, false);
+        const content = buildContent(slideFile, false) ?? (touchedByUpdate.has(slideFile) ? slideContents[slideFile] : null);
         if (content === null) continue;
         if (!isWellFormedXml(content)) {
           // 保住整份檔案：這一頁維持原樣，不要寫入壞掉的 XML
@@ -3099,6 +3345,12 @@ export const processPptx = async (
         }
         loadedZip.file(slideFile, content);
       }
+    }
+
+    // 更新紀錄放在檔案裡的自訂 XML 部件（只有同頁對照；另加譯文頁的原稿頁不動，沒有要比對的）
+    if (!duplicateMode) {
+      try { await writePptxStore(loadedZip, uniqueEntries(outEntries)); }
+      catch (e) { console.warn('寫入更新紀錄失敗，之後再上傳會改用 AI 比對', e); }
     }
 
     stripZipFolderEntries(loadedZip);
