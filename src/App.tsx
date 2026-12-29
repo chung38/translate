@@ -43,7 +43,7 @@ import { api, errorMessage, type Credit } from './utils/api';
 import { inspectFile, type Preflight } from './utils/filePreflight';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
 import { processDocx, processExcel, processPdf, processPptx } from './utils/documentProcessors';
-import type { PptxLayoutMode, PdfLayoutMode, ContentMode } from './utils/documentProcessors';
+import type { PptxLayoutMode, PdfLayoutMode, ContentMode, DocxUpdateReport } from './utils/documentProcessors';
 import { 
   auth, 
   db, 
@@ -212,6 +212,8 @@ export default function App() {
   const [contentMode, setContentMode] = useState<ContentMode>('bilingual');
   // 翻完再校對：on = 翻好一批後再對照原文檢查一次，自動修正漏譯、數字、用詞（多花一些時間與 API 費用）
   const [reviewMode, setReviewMode] = useState<'on' | 'off'>('on');
+  // 更新翻譯：客戶改了移件翻翻好的 Word 再上傳時，哪些段落重翻了
+  const [updateReports, setUpdateReports] = useState<(DocxUpdateReport & { file: string; free: boolean })[]>([]);
   const [industry, setIndustry] = useState('');
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
   const [uploadStatus, setUploadStatus] = useState<Record<string, 'uploading' | 'success' | 'error'>>({});
@@ -732,6 +734,7 @@ export default function App() {
       setError(null);
       clearQualityIssues();
       clearReviewFixes();
+      setUpdateReports([]);
       setTranslationReview(reviewMode === 'on');
       setProgress(0);
       setFileProgress({});
@@ -765,9 +768,13 @@ export default function App() {
           // 同一份檔案 12 小時內還有沒結束的工作單：後端沿用，不再扣（失敗、重新整理、當掉後重試都一樣）
           const pre = await getPreflight(currentFile);
           if (!pre.ok) throw new Error(pre.message);
-          const r = await api<{ jobId: string | null; reused?: boolean } & Partial<Credit>>('/api/jobs', {
+          const r = await api<{ jobId: string | null; reused?: boolean; freeUpdate?: boolean } & Partial<Credit>>('/api/jobs', {
             method: 'POST',
-            body: JSON.stringify({ file: currentFile.name, fileHash: pre.hash, languages: selectedLanguages, chars: pre.chars }),
+            body: JSON.stringify({
+              file: currentFile.name, fileHash: pre.hash, languages: selectedLanguages, chars: pre.chars,
+              // 移件翻翻過的 Word（客戶改了中文再上傳）：只重翻改過的段落
+              ...(pre.update ? { update: { chars: pre.update.changedChars, checkChars: pre.update.checkChars, marked: pre.update.marked } } : {}),
+            }),
           });
           if (!r.ok) {
             const err = new Error(errorMessage(r.data, '無法開始翻譯，請稍後再試'));
@@ -778,6 +785,8 @@ export default function App() {
           }
           jobId = r.data.jobId;
           if (r.data.reused) setStatusMessage(`正在處理第 ${i + 1} / ${filesToProcess.length} 份文件: ${currentFile.name}（12 小時內重試，不再扣額度）`);
+          else if (r.data.freeUpdate) setStatusMessage(`正在處理第 ${i + 1} / ${filesToProcess.length} 份文件: ${currentFile.name}（更新翻譯：只重翻改過的段落，不扣額度）`);
+          const freeUpdate = !!r.data.freeUpdate;
           if (r.data.enabled) setCredit(prev => ({ ...(prev as Credit), ...r.data } as Credit));
           setTranslationJob(jobId);
           startDocumentGlossary();   // 每份檔案各自整理人名與專有名詞對照表
@@ -785,7 +794,8 @@ export default function App() {
           let results: { blob: Blob, name: string }[] = [];
           switch (extension) {
             case 'docx':
-              results = await processDocx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode);
+              results = await processDocx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode,
+                (rep) => setUpdateReports(prev => [...prev, { ...rep, file: currentFile.name, free: freeUpdate }]));
               break;
             case 'xlsx':
               results = await processExcel(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, contentMode);
@@ -1046,6 +1056,35 @@ export default function App() {
               </motion.div>
             )}
             </AnimatePresence>
+
+            {updateReports.length > 0 && status !== 'processing' && status !== 'translating' && status !== 'generating' && (
+              <div className="note note--signal mb-4">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  {updateReports.map((u, k) => (
+                    <div key={k} className={k ? 'mt-2' : ''}>
+                      <p className="font-bold">「{u.file}」是移件翻翻過的檔案，已更新翻譯{u.free ? '（這次沒有扣額度）' : ''}</p>
+                      {u.checkFailed ? (
+                        <p>這份是舊版翻出來的檔案，這次沒能比對出哪些段落改過，所以舊譯文都沒動。請稍後再試一次。</p>
+                      ) : u.changed.length ? (
+                        <>
+                          <p>重翻了 {u.changed.length} 段改過的中文，其他 {u.unchanged} 段保留原本的譯文：</p>
+                          <ul className="list-disc pl-4 space-y-0.5">
+                            {u.changed.slice(0, 10).map((c, i) => <li key={i}>{c}</li>)}
+                          </ul>
+                          {u.changed.length > 10 && <p className="mt-1">…等共 {u.changed.length} 段</p>}
+                        </>
+                      ) : (
+                        <p>沒有找到改過的中文，{u.unchanged} 段原本的譯文都保留。新加的中文段落會照常翻譯。</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <button onClick={() => setUpdateReports([])} aria-label="關閉" className="opacity-60 hover:opacity-100 transition-opacity ml-2 shrink-0">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
 
             {reviewCount > 0 && status !== 'processing' && status !== 'translating' && status !== 'generating' && (
               <details className="note note--signal mb-4 !block">

@@ -4,6 +4,7 @@
 export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
 const SYSTEM_PROMPT = 'You are a helpful assistant that translates text into multiple languages and outputs only structured JSON.';
 export const GLOSSARY_SYSTEM_PROMPT = 'You are a translation coordinator. You list the names and recurring terms of a document with one fixed translation each, and output only structured JSON.';
+export const MATCH_SYSTEM_PROMPT = 'You check whether each translation still matches its (possibly edited) source text, and output only structured JSON.';
 export const REVIEW_SYSTEM_PROMPT = 'You are a meticulous translation reviewer. You compare each translation with its source, fix only real errors, and output only structured JSON.';
 
 export interface Provider {

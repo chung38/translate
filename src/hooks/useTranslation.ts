@@ -329,6 +329,22 @@ export const annotateFirstMentions = (sources: string[], translations: string[],
     return out;
   });
 
+/** 比對結果：{"changed":[0,3]} → [0,3]；格式不對回傳 null */
+export const parseChangedIndices = (content: string): number[] | null => {
+  const text = String(content || '').trim();
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first < 0 || last <= first) return null;
+  let parsed: any;
+  const raw = text.slice(first, last + 1);
+  try { parsed = JSON.parse(raw); }
+  catch {
+    try { parsed = JSON.parse(jsonrepair(raw)); } catch { return null; }
+  }
+  if (!Array.isArray(parsed?.changed)) return null;
+  return parsed.changed.map(Number).filter((n: number) => Number.isInteger(n));
+};
+
 // ─── 第二輪校對 ──────────────────────────────────────────────────────────
 // 翻完一批之後，把「原文＋譯文」送回後端（mode: 'review'），模型只回要修正的那幾筆。
 // 修正不會照單全收：標籤對不上會先修，數字被改壞、中文殘留、譯文被砍掉大半的修正一律不採用。
@@ -613,6 +629,34 @@ export const useTranslation = (
         }
       }
     }
+  };
+
+  // 更新翻譯（舊版輸出）：比對每一組原文＋譯文，回傳哪幾組的中文改過、要重翻。
+  // 任何一批比對失敗就回傳 null（不知道哪裡改過，畫面會提醒，不會亂改）。
+  const checkPairs = async (pairs: { source: string; translation: string }[], industry: string): Promise<boolean[] | null> => {
+    const result = pairs.map(() => false);
+    const items = pairs.map((p, idx) => ({ idx, source: p.source, translation: p.translation }));
+    for (const chunk of chunkForReview(items)) {
+      if (isCancelledRef.current) throw new Error('Cancelled');
+      let content = '';
+      for (let attempt = 0; ; attempt++) {
+        try {
+          content = await callTranslateApi({ mode: 'match', items: chunk.map(it => ({ source: it.source, translation: it.translation })), industry });
+          break;
+        } catch (err) {
+          const plan = attempt < 3 ? retryPlan(err, attempt) : null;
+          if (!plan || isCancelledRef.current) {
+            console.warn('[Update] 比對失敗：', (err as Error)?.message);
+            return null;
+          }
+          await sleep(plan.waitMs);
+        }
+      }
+      const changed = parseChangedIndices(content);
+      if (!changed) return null;
+      for (const i of changed) if (i >= 0 && i < chunk.length) result[chunk[i].idx] = true;
+    }
+    return result;
   };
 
   // 第二輪校對：對照原文檢查這一批譯文（單一語言），回傳修正後的譯文。
@@ -920,7 +964,7 @@ export const useTranslation = (
   // For brevity, I'll export an object that contains the state and functions.
 
   // 文件處理程式（documentProcessors.ts）開始翻譯前會呼叫 translateBatch.prepareDocument 整理對照表
-  const translateBatchWithGlossary = Object.assign(translateBatch, { prepareDocument });
+  const translateBatchWithGlossary = Object.assign(translateBatch, { prepareDocument, checkPairs });
 
   return {
     status,

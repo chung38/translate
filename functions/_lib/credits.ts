@@ -10,6 +10,11 @@
 //             - 每張工作單有次數與字數上限；免費試用的份數每份檔案字數比較少（FREE_FILE_CHARS）
 //
 // 計費單位：一份上傳的檔案算 1 份，不管選幾種語言、輸出成一個或多個檔案。
+//
+// 更新翻譯（客戶改了移件翻譯好的 Word 裡幾段中文，再上傳）：只重翻改過的段落。
+//   已購買額度的帳號，要重翻的字數在 UPDATE_FREE_CHARS（預設 3,000 字）以內、而且是有書籤的新版輸出：
+//   不扣額度，每人每 24 小時最多 MAX_FREE_UPDATES_PER_DAY 次；其他情況照常算 1 份。
+//   舊版輸出要先請模型比對（mode: 'match'），比對的字數用工作單另外的額度（max_check_chars），不能拿來翻譯。
 
 export const DEFAULT_FREE_QUOTA = 2;
 export const JOB_MAX_CALLS = 3000;   // 開了「翻完再校對」每批會多一次呼叫，所以是原本 1500 的兩倍
@@ -20,6 +25,17 @@ export const JOB_TTL_MS = 12 * 3600_000;
 // 翻譯前整理人名對照表再送一次原文，加上失敗重送）
 export const DEFAULT_FREE_FILE_CHARS = 50_000;
 export const JOB_CHAR_FACTOR = 3.5;
+export const DEFAULT_UPDATE_FREE_CHARS = 3_000;
+export const MAX_FREE_UPDATES_PER_DAY = 20;
+export const MAX_CHECK_CHARS = 200_000;   // 舊版輸出比對用的字數上限（原文＋譯文）
+
+export const updateFreeChars = (env: { UPDATE_FREE_CHARS?: string }) => {
+  const n = Number(env.UPDATE_FREE_CHARS);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_UPDATE_FREE_CHARS;
+};
+// 免費更新的工作單字數上限：要重翻的字數 × 語言數 × 3.5（對照表、翻譯、校對）
+export const updateCharCap = (langCount: number, freeChars = DEFAULT_UPDATE_FREE_CHARS) =>
+  Math.ceil(freeChars * Math.max(1, langCount) * JOB_CHAR_FACTOR);
 
 export interface Credit { uid: string; email: string | null; quota: number; used: number; updated_at?: string }
 export interface LedgerEntry { id: number; uid: string; kind: string; files: number; amount: number | null; note: string | null; by_email: string | null; created_at: string }
@@ -95,7 +111,8 @@ export async function ensureCreditTables(db: D1Database) {
     db.prepare('CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, kind TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, amount INTEGER, note TEXT, by_email TEXT, created_at TEXT NOT NULL)'),
     db.prepare('CREATE INDEX IF NOT EXISTS ledger_uid ON ledger (uid, id)'),
     db.prepare(`CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, uid TEXT NOT NULL, file TEXT, calls INTEGER NOT NULL DEFAULT 0, max_calls INTEGER NOT NULL, created_at INTEGER NOT NULL, chars INTEGER NOT NULL DEFAULT 0,
-      file_hash TEXT, langs TEXT, max_chars INTEGER, ok_calls INTEGER NOT NULL DEFAULT 0, charged INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open')`),
+      file_hash TEXT, langs TEXT, max_chars INTEGER, ok_calls INTEGER NOT NULL DEFAULT 0, charged INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open',
+      kind TEXT NOT NULL DEFAULT 'full', check_chars INTEGER NOT NULL DEFAULT 0, max_check_chars INTEGER NOT NULL DEFAULT 0)`),
   ]);
   // 舊版建立的資料表少了新欄位：補上
   const jobCols = await columnsOf(db, 'jobs');
@@ -107,6 +124,9 @@ export async function ensureCreditTables(db: D1Database) {
   if (!jobCols.has('ok_calls')) add.push('ALTER TABLE jobs ADD COLUMN ok_calls INTEGER NOT NULL DEFAULT 0');
   if (!jobCols.has('charged')) add.push('ALTER TABLE jobs ADD COLUMN charged INTEGER NOT NULL DEFAULT 0');
   if (!jobCols.has('state')) add.push("ALTER TABLE jobs ADD COLUMN state TEXT NOT NULL DEFAULT 'open'");
+  if (!jobCols.has('kind')) add.push("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'full'");
+  if (!jobCols.has('check_chars')) add.push('ALTER TABLE jobs ADD COLUMN check_chars INTEGER NOT NULL DEFAULT 0');
+  if (!jobCols.has('max_check_chars')) add.push('ALTER TABLE jobs ADD COLUMN max_check_chars INTEGER NOT NULL DEFAULT 0');
   const accCols = await columnsOf(db, 'accounts');
   if (!accCols.has('email_key')) add.push('ALTER TABLE accounts ADD COLUMN email_key TEXT');
   for (const sql of add) {
@@ -163,6 +183,8 @@ export interface JobRequest {
   languages: string[];     // 這次選的目標語言
   charge: boolean;         // false：不扣額度（管理員）
   charCap: (langCount: number) => number;   // 依語言數算這張工作單的字數上限
+  kind?: 'full' | 'update';  // update：免費的更新翻譯（不扣額度，charge 要是 false）
+  checkCap?: number;         // 舊版輸出比對用的字數上限
 }
 export type StartJobResult =
   | { ok: true; jobId: string; reused: boolean; maxChars: number; credit: Credit | null }
@@ -187,7 +209,8 @@ export async function startJob(db: D1Database, uid: string, req: JobRequest, now
   if (prev) {
     const langs = [...new Set([...parseLangs(prev.langs), ...req.languages])];
     const maxChars = Math.max(prev.max_chars ?? 0, req.charCap(langs.length));
-    await db.prepare('UPDATE jobs SET langs = ?2, max_chars = ?3 WHERE id = ?1').bind(prev.id, JSON.stringify(langs), maxChars).run();
+    await db.prepare('UPDATE jobs SET langs = ?2, max_chars = ?3, max_check_chars = MAX(max_check_chars, ?4) WHERE id = ?1')
+      .bind(prev.id, JSON.stringify(langs), maxChars, Math.max(0, Math.floor(req.checkCap ?? 0))).run();
     return { ok: true, jobId: prev.id, reused: true, maxChars, credit: await getCredit(db, uid) };
   }
 
@@ -198,10 +221,12 @@ export async function startJob(db: D1Database, uid: string, req: JobRequest, now
   }
   const jobId = crypto.randomUUID();
   const maxChars = req.charCap(req.languages.length);
+  const kind = req.kind === 'update' && !req.charge ? 'update' : 'full';
   const stmts = [db.prepare(
-    "INSERT INTO jobs (id, uid, file, calls, max_calls, created_at, file_hash, langs, max_chars, ok_calls, charged, state) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, 0, ?9, 'open')"
-  ).bind(jobId, uid, name, JOB_MAX_CALLS, now, req.fileHash || null, JSON.stringify(req.languages), maxChars, req.charge ? 1 : 0)];
+    "INSERT INTO jobs (id, uid, file, calls, max_calls, created_at, file_hash, langs, max_chars, ok_calls, charged, state, kind, max_check_chars) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, 0, ?9, 'open', ?10, ?11)"
+  ).bind(jobId, uid, name, JOB_MAX_CALLS, now, req.fileHash || null, JSON.stringify(req.languages), maxChars, req.charge ? 1 : 0, kind, Math.max(0, Math.floor(req.checkCap ?? 0)))];
   if (req.charge) stmts.push(db.prepare("INSERT INTO ledger (uid, kind, files, note, created_at) VALUES (?1, 'use', -1, ?2, ?3)").bind(uid, name, ts));
+  else if (kind === 'update') stmts.push(db.prepare("INSERT INTO ledger (uid, kind, files, note, created_at) VALUES (?1, 'update', 0, ?2, ?3)").bind(uid, `${name}（更新翻譯，不扣額度）`, ts));
   await db.batch(stmts);
   return { ok: true, jobId, reused: false, maxChars, credit: await getCredit(db, uid) };
 }
@@ -211,10 +236,31 @@ export type JobCheck =
   | { ok: false; reason: 'missing' | 'closed' | 'expired' | 'cap' | 'lang' };
 
 // 每一批翻譯：確認工作單是本人的、還沒結束或過期、次數與字數都沒超過、語言是開始時選的，順便記下來
-export async function useJob(db: D1Database, uid: string, jobId: string, chars = 0, languages: string[] = [], now = Date.now()): Promise<JobCheck> {
+// 過去 24 小時用了幾次免費更新
+export async function freeUpdatesToday(db: D1Database, uid: string, now = Date.now()): Promise<number> {
+  await ensureCreditTables(db);
+  const row = await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE uid = ?1 AND kind = 'update' AND created_at > ?2").bind(uid, now - 86400_000).first<{ n: number }>();
+  return Number(row?.n ?? 0);
+}
+
+export async function useJob(db: D1Database, uid: string, jobId: string, chars = 0, languages: string[] = [], now = Date.now(), mode: 'translate' | 'match' = 'translate'): Promise<JobCheck> {
   if (!jobId) return { ok: false, reason: 'missing' };
   await ensureCreditTables(db);
   const n = Math.max(0, Math.floor(chars));
+  if (mode === 'match') {
+    // 比對只用工作單的「比對」額度，不動翻譯的字數
+    const row = await db.prepare(
+      `UPDATE jobs SET calls = calls + 1, check_chars = check_chars + ?4
+       WHERE id = ?1 AND uid = ?2 AND state = 'open' AND calls < max_calls AND created_at > ?3 AND check_chars + ?4 <= max_check_chars
+       RETURNING ok_calls`
+    ).bind(jobId, uid, now - JOB_TTL_MS, n).first<{ ok_calls: number }>();
+    if (row) return { ok: true, firstSuccessPending: false };
+    const job = await db.prepare('SELECT state, created_at FROM jobs WHERE id = ?1 AND uid = ?2').bind(jobId, uid).first<{ state: string; created_at: number }>();
+    if (!job) return { ok: false, reason: 'missing' };
+    if (job.state !== 'open') return { ok: false, reason: 'closed' };
+    if (job.created_at <= now - JOB_TTL_MS) return { ok: false, reason: 'expired' };
+    return { ok: false, reason: 'cap' };
+  }
   const row = await db.prepare(
     `UPDATE jobs SET calls = calls + 1, chars = chars + ?4
      WHERE id = ?1 AND uid = ?2 AND state = 'open' AND calls < max_calls AND created_at > ?3 AND chars + ?4 <= COALESCE(max_chars, ?5)

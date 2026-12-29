@@ -348,3 +348,56 @@ describe('資料庫出錯時擋下，不放行', () => {
     expect(vi.mocked(fetch).mock.calls.some(c => String(c[0]).includes('openai'))).toBe(false);
   });
 });
+
+describe('更新翻譯（客戶改了移件翻翻好的 Word 再上傳）', () => {
+  let db: D1Database;
+  let env: any;
+  beforeEach(() => { db = fakeD1().db; env = { DB: db, FIREBASE_PROJECT_ID: 'p', OPENAI_API_KEY: 'sk' }; });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const paidUser = () => { const u = newUser(); stubFetch({ quota: { [u.uid]: 20 } }); return u; };
+  const upd = (chars: number, marked = true, checkChars = 0) => ({ update: { chars, checkChars, marked } });
+
+  it('已購買額度、有書籤、要重翻的字數少：不扣額度，留下紀錄；字數上限只夠更新', async () => {
+    const { uid, token } = paidUser();
+    const j = await call(jobsPost, env, '/api/jobs', { token, body: start('手冊_改.docx', ['越南文'], upd(800)) });
+    expect(j.status).toBe(200);
+    expect(j.body).toMatchObject({ freeUpdate: true, used: 0 });
+    expect(j.body.maxChars).toBe(3_000 * JOB_CHAR_FACTOR);
+    const log = await listLedger(db, uid);
+    expect(log[0]).toMatchObject({ kind: 'update', files: 0 });
+    expect(log[0].note).toContain('更新翻譯');
+    expect((await translate(env, token, j.body.jobId, ['字'.repeat(9_000)])).status).toBe(200);
+    expect((await translate(env, token, j.body.jobId, ['字'.repeat(2_000)])).status).toBe(403);   // 超過更新的量
+  });
+
+  it('改的字太多、沒書籤（舊版輸出）、免費試用帳號：照常扣 1 份', async () => {
+    const a = paidUser();
+    expect((await call(jobsPost, env, '/api/jobs', { token: a.token, body: start('大改.docx', ['越南文'], upd(5_000)) })).body).toMatchObject({ freeUpdate: false, used: 1 });
+    expect((await call(jobsPost, env, '/api/jobs', { token: a.token, body: start('舊版.docx', ['越南文'], upd(100, false)) })).body).toMatchObject({ freeUpdate: false, used: 2 });
+    const free = newUser();
+    stubFetch();
+    expect((await call(jobsPost, env, '/api/jobs', { token: free.token, body: start('試用.docx', ['越南文'], upd(100)) })).body).toMatchObject({ freeUpdate: false, used: 1 });
+  });
+
+  it('免費更新每人 24 小時最多 20 次', async () => {
+    const { token } = paidUser();
+    for (let i = 0; i < 20; i++) {
+      expect((await call(jobsPost, env, '/api/jobs', { token, body: start(`改${i}.docx`, ['越南文'], upd(10)) })).body.freeUpdate).toBe(true);
+    }
+    expect((await call(jobsPost, env, '/api/jobs', { token, body: start('改21.docx', ['越南文'], upd(10)) })).body).toMatchObject({ freeUpdate: false, used: 1 });
+  });
+
+  it('比對（舊版輸出）用另外的字數額度，不能拿來翻譯；沒有比對額度的工作單不能比對', async () => {
+    const { token } = paidUser();
+    const j = await call(jobsPost, env, '/api/jobs', { token, body: start('舊版.docx', ['越南文'], upd(0, false, 1_000)) });
+    const match = (items: { source: string; translation: string }[]) =>
+      call(translatePost, env, '/api/translate', { token, body: { mode: 'match', items }, headers: { 'X-Job-Id': j.body.jobId } });
+    expect((await match([{ source: '字'.repeat(300), translation: 'a'.repeat(600) }])).status).toBe(200);
+    expect((await match([{ source: '字'.repeat(100), translation: 'a'.repeat(100) }])).status).toBe(403);   // 比對額度用完
+    expect((await translate(env, token, j.body.jobId, ['安全第一'])).status).toBe(200);   // 翻譯照常
+    const k = await call(jobsPost, env, '/api/jobs', { token, body: start('一般.docx') });
+    const r = await call(translatePost, env, '/api/translate', { token, body: { mode: 'match', items: [{ source: '甲', translation: 'a' }] }, headers: { 'X-Job-Id': k.body.jobId } });
+    expect(r.status).toBe(403);
+  });
+});

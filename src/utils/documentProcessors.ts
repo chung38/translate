@@ -1,3 +1,4 @@
+import { applyLegacyChanges, docxSourceText, findLegacyPairs, markDocxTranslation, maxBookmarkId, refreshMarkedParagraphs, sourceFingerprint, stripYctAttrs, type LegacyPair } from './docxUpdate';
 import React from 'react';
 import type { Worksheet } from 'exceljs';
 import { fitWorksheet, isSymbolFont, setCellAlignment, splitSymbolRuns, symbolCharsOf, type MeasureText } from './excelFit';
@@ -210,7 +211,17 @@ export const neededLanguages = (text: string, targetLanguages: string[]) =>
 // 整理人名與專有名詞的對照表（src/hooks/useTranslation.ts）。沒有就跳過。
 export type TranslateBatchFn = ((texts: string[], targetLangs: string[], industry: string) => Promise<Record<string, string>[]>) & {
   prepareDocument?: (texts: string[], targetLangs: string[], industry: string) => Promise<void>;
+  /** 舊版雙語輸出：每一組原文＋譯文還對不對得上（true＝原文改過、要重翻）。失敗回傳 null */
+  checkPairs?: (pairs: { source: string; translation: string }[], industry: string) => Promise<boolean[] | null>;
 };
+
+/** Word「更新翻譯」的結果，給畫面顯示 */
+export interface DocxUpdateReport {
+  kind: 'marked' | 'legacy';   // marked：有書籤的新版輸出；legacy：舊版輸出（請模型比對過）
+  unchanged: number;           // 保留原譯文的段落數
+  changed: string[];           // 重翻的段落（原文開頭）
+  checkFailed?: boolean;       // 舊版輸出比對失敗：沒有更新任何段落
+}
 
 // ─── 共用的分批翻譯 ────────────────────────────────────────────────────────
 // 依「每一項還缺哪些語言」分組，只把真正需要的語言送去 API。
@@ -1347,7 +1358,9 @@ export const processDocx = async (
   isCancelledRef: React.MutableRefObject<boolean>,
   outputMode: 'combined' | 'separate' = 'combined',
   // 輸出內容：原文＋譯文（預設），或只留譯文
-  contentMode: ContentMode = 'bilingual'
+  contentMode: ContentMode = 'bilingual',
+  // 這份是移件翻翻過的檔案（客戶改了中文再上傳）：回報哪些段落重翻了
+  onUpdate?: (report: DocxUpdateReport) => void
 ) => {
   updateProgress(10, 'processing');
   const translationOnly = contentMode === 'translation-only';
@@ -1383,21 +1396,65 @@ export const processDocx = async (
   const fileContents: Record<string, string> = {};
   let globalMarkerCounter = 0;
 
+  // ── 先讀進每個部件，認出「移件翻翻過、客戶改了中文」的段落 ──
+  const preContents: Record<string, string> = {};
+  const legacyPairs: LegacyPair[] = [];
+  let anyMarks = false;
+  const markedReport: DocxUpdateReport = { kind: 'marked', unchanged: 0, changed: [] };
   for (const docFile of docFiles) {
     if (isCancelledRef.current) throw new Error('Cancelled');
     let content = await loadedZip.file(docFile)?.async('text');
+    if (!content) continue;
+    const isTargetAsian = targetLanguages.some(l => ['zh', 'ja', 'ko'].includes(langBase(l)));
+    if (!isTargetAsian) {
+      content = content.replace(/\s+w:eastAsia="[^"]+"/g, '');
+      content = content.replace(/\s+w:eastAsiaTheme="[^"]+"/g, '');
+      content = content.replace(/\s+w:hint="eastAsia"/g, '');
+      content = content.replace(/<w:eastAsianLayout\b[^>]*\/>/g, '');
+    }
+
+    // 直書標題欄先合併成一段，否則每個字都會被當成獨立段落各翻一次
+    content = mergeVerticalLabelCells(content);
+
+    // 有書籤的段落：中文沒改就保留原譯文；改過就拿掉舊譯文、重翻
+    const upd = refreshMarkedParagraphs(content);
+    content = upd.xml;
+    if (upd.hasMarks) {
+      anyMarks = true;
+      markedReport.unchanged += upd.unchanged;
+      markedReport.changed.push(...upd.changed);
+    } else {
+      const lg = findLegacyPairs(content, `${docFile}#`);
+      content = lg.xml;
+      legacyPairs.push(...lg.pairs);
+    }
+    preContents[docFile] = content;
+  }
+
+  // 舊版輸出（沒有書籤）：請模型比對每一段譯文還對不對得上中文，對不上的才重翻
+  let changedLegacy = new Set<string>();
+  const useLegacy = !anyMarks && legacyPairs.length >= 3;
+  let legacyReport: DocxUpdateReport | null = null;
+  if (useLegacy) {
+    const check = (translateBatch as TranslateBatchFn).checkPairs;
+    const verdict = check ? await check(legacyPairs.map(p => ({ source: p.source, translation: p.translation })), industry) : null;
+    if (verdict) changedLegacy = new Set(legacyPairs.filter((_, i) => verdict[i]).map(p => p.key));
+    legacyReport = {
+      kind: 'legacy',
+      unchanged: legacyPairs.length - changedLegacy.size,
+      changed: legacyPairs.filter(p => changedLegacy.has(p.key)).map(p => p.source.slice(0, 60)),
+      ...(verdict ? {} : { checkFailed: true }),
+    };
+  }
+  const updateMode = anyMarks || useLegacy;
+  if (anyMarks) onUpdate?.(markedReport);
+  else if (legacyReport) onUpdate?.(legacyReport);
+
+  for (const docFile of docFiles) {
+    if (isCancelledRef.current) throw new Error('Cancelled');
+    let content: string | undefined = preContents[docFile];
+    if (content !== undefined) content = applyLegacyChanges(content, changedLegacy);
     if (content) {
-      const isTargetAsian = targetLanguages.some(l => ['zh', 'ja', 'ko'].includes(langBase(l)));
-      if (!isTargetAsian) {
-        content = content.replace(/\s+w:eastAsia="[^"]+"/g, '');
-        content = content.replace(/\s+w:eastAsiaTheme="[^"]+"/g, '');
-        content = content.replace(/\s+w:hint="eastAsia"/g, '');
-        content = content.replace(/<w:eastAsianLayout\b[^>]*\/>/g, '');
-      }
-
-      // 直書標題欄先合併成一段，否則每個字都會被當成獨立段落各翻一次
-      content = mergeVerticalLabelCells(content);
-
       // ── 第一步：掃描每個 <w:p>，若含可翻譯文字則加 data-mid ──
       content = content.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g, (pBlock) => {
         const runs = parseDocxParagraphRuns(pBlock, unescapeXml);
@@ -1439,8 +1496,11 @@ export const processDocx = async (
   // DOCX 的相鄰段落要分開判斷，不能先串成同一段。
   // 只檢查本段與下一段：原檔常見「中文 → 譯文」排列；不看上一段可避免
   // 「上一題的印尼文」讓下一題尚未翻譯的中文被錯誤跳過。
+  // 移件翻翻過的檔案（更新翻譯）：譯文都在同一段裡，只看本段，
+  // 客戶新加的中文段落才不會因為下一段已有譯文而被跳過
   const docxScopeTexts = (i: number): string[] => {
     const cur = textsToTranslate[i];
+    if (updateMode || /data-yct="changed"/.test(cur.pBlock)) return [stripTags(cur.text)].filter(Boolean);
     return [cur, textsToTranslate[i + 1]]
       .filter((t): t is typeof cur => !!t && t.file === cur.file)
       .map(t => stripTags(t.text))
@@ -1483,7 +1543,10 @@ export const processDocx = async (
 
     for (const docFile of docFiles) {
       let content = fileContents[docFile];
+      if (content === undefined) continue;
       const fileTexts = textsToTranslate.filter(t => t.file === docFile);
+      // 譯文外面包一組隱藏書籤（名稱裡有原文指紋），之後客戶改了中文再上傳，才認得出哪一段要重翻
+      let nextBookmarkId = Math.max(maxBookmarkId(content), 880000) + 1;
       
       content = content.replace(/<w:p\b[^>]*data-mid="([^"]+)"[^>]*>[\s\S]*?<\/w:p>/g, (pBlock, markerId) => {
         const currentItem = fileTexts.find(t => t.markerId === markerId);
@@ -1501,7 +1564,7 @@ export const processDocx = async (
 
           // 每個語言一組譯文 run；雙語模式每組前面換行接在原文後，
           // 只留譯文時各組之間換行、整組取代原文
-          const langRunGroups: string[] = [];
+          const langRunGroups: { lang: string; runs: string }[] = [];
           const currentScopes = docxScopeTexts(textsToTranslate.indexOf(currentItem));
           langs.forEach(lang => {
             // 本段或緊接的下一段已有該語言 → 不重複附加
@@ -1575,15 +1638,16 @@ export const processDocx = async (
                 appendedRuns += `<w:r>${defaultRPr}<w:t xml:space="preserve">${escapeXml(remainingText)}</w:t></w:r>`;
               }
             }
-            if (appendedRuns) langRunGroups.push(appendedRuns);
+            if (appendedRuns) langRunGroups.push({ lang, runs: appendedRuns });
           });
 
           // 換行前留一個空白：Word 裡看不出來，但複製文字或給其他程式讀時，
           // 原文和譯文才不會黏成「工號Mã số nhân viên」
           const lineBreak = `<w:r><w:t xml:space="preserve"> </w:t><w:br/></w:r>`;
+          const fingerprint = sourceFingerprint(docxSourceText(pBlock));
           const appendedRuns = translationOnly
-            ? langRunGroups.join(lineBreak)
-            : langRunGroups.map(runs => lineBreak + runs).join('');
+            ? langRunGroups.map(g => g.runs).join(lineBreak)
+            : langRunGroups.map(g => markDocxTranslation(lineBreak + g.runs, g.lang, fingerprint, nextBookmarkId++)).join('');
           
           // 移除 data-mid 屬性，並強制段落左對齊（避免兩端對齊造成翻譯文字字間距過大）
           // 只留譯文時置中、靠右照舊，只把兩端／分散對齊改成靠左；沒有譯文的段落完全不動
@@ -1629,6 +1693,7 @@ export const processDocx = async (
       });
 
       content = content.replace(/(<w:tbl\b[^>]*>)(?!\s*<w:tblPr\b)/g, '$1<w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr>');
+      content = stripYctAttrs(content);
       
       if (!isWellFormedXml(content)) {
         console.error(`[docx] ${docFile} 產出的 XML 不合法，已略過這個部件的譯文`);

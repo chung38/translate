@@ -4,9 +4,10 @@
 // - 檔案指紋送給後端（/api/jobs）：同一份檔案 12 小時內重試沿用同一張工作單，不再扣額度。
 // - 字數是估計值，給後端先擋掉太大的免費試用檔案（真正的上限後端每次呼叫都會再算）。
 import JSZip from 'jszip';
+import { planDocxUpdate, type DocxUpdatePlan } from './docxUpdate';
 
 export type Preflight =
-  | { ok: true; hash: string; chars: number }
+  | { ok: true; hash: string; chars: number; update?: DocxUpdatePlan }
   | { ok: false; message: string };
 
 // 掃描的 PDF 頁面沒有文字層，要靠 OCR；用這個字數估計一頁
@@ -50,7 +51,7 @@ export function xmlTextChars(xml: string, tag: RegExp): number {
   return n;
 }
 
-async function inspectOffice(data: ArrayBuffer, ext: string): Promise<number | null> {
+async function inspectOffice(data: ArrayBuffer, ext: string): Promise<{ chars: number; update?: DocxUpdatePlan } | null> {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(data);
@@ -60,11 +61,15 @@ async function inspectOffice(data: ArrayBuffer, ext: string): Promise<number | n
   if (!zip.file(REQUIRED_PART[ext])) return null;
   const { file, tag } = TEXT_PARTS[ext];
   let chars = 0;
+  let update: DocxUpdatePlan | undefined;
   for (const entry of Object.values(zip.files)) {
     if (entry.dir || !file.test(entry.name)) continue;
-    chars += xmlTextChars(await entry.async('string'), tag);
+    const xml = await entry.async('string');
+    chars += xmlTextChars(xml, tag);
+    // 移件翻翻過的 Word（客戶改了中文再上傳）：算出要重翻的字數
+    if (ext === 'docx' && entry.name === 'word/document.xml') update = planDocxUpdate(xml) ?? undefined;
   }
-  return chars;
+  return { chars, ...(update ? { update } : {}) };
 }
 
 // PDF 用 pdf.js 讀（可換成假的，給測試用）
@@ -112,11 +117,11 @@ export async function inspectFile(file: File, loadPdf: PdfLoader = defaultPdfLoa
   }
   if (!data.byteLength) return { ok: false, message: `「${file.name}」是空的檔案。` };
 
-  let chars: number | null;
-  if (ext === 'pdf') chars = await inspectPdf(data, loadPdf);
-  else if (REQUIRED_PART[ext]) chars = await inspectOffice(data, ext);
+  let info: { chars: number; update?: DocxUpdatePlan } | null;
+  if (ext === 'pdf') { const n = await inspectPdf(data, loadPdf); info = n === null ? null : { chars: n }; }
+  else if (REQUIRED_PART[ext]) info = await inspectOffice(data, ext);
   else return { ok: false, message: `「${file.name}」的格式不支援。` };
 
-  if (chars === null) return { ok: false, message: brokenMessage(file.name, ext) };
-  return { ok: true, hash: await sha256Hex(data), chars };
+  if (info === null) return { ok: false, message: brokenMessage(file.name, ext) };
+  return { ok: true, hash: await sha256Hex(data), ...info };
 }

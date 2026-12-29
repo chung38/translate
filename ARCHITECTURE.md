@@ -150,6 +150,22 @@ npm run dev        # 只改畫面、要即時更新時用：http://localhost:517
 3. **帶著有效的工作單**（見上一段）。沒接 D1 時退回舊方式：比對 Firestore 的額度與翻譯紀錄筆數。
 4. **每人每天的次數上限**（預設 2000 次，台灣時間 0 點重新計算，管理員不限）。這是防止有人寫程式一直呼叫、讓翻譯費用暴增的最後一道防線。次數記在 D1 的 `api_usage` 資料表，90 天前的紀錄會自動清掉。
 
+### 一份檔案會送哪幾種請求（`mode`）
+
+| mode | 什麼時候 | 回什麼 |
+|---|---|---|
+| （沒有） | 每一批翻譯，帶著這一批用得到的人名對照表與稱呼 | 譯文 |
+| `glossary` | 每份檔案開始翻之前一次：整理人名、專有名詞、反覆出現的用語，各定一個譯名 | 對照表 |
+| `review` | 「翻完再校對」開著時，每一批翻好後對照原文檢查 | 只回要修正的段落 |
+| `match` | 更新翻譯、舊版輸出（沒有書籤）：比對譯文還對不對得上改過的中文 | 只回對不上的編號（用工作單另外的比對額度） |
+
+### Word 更新翻譯
+
+雙語 Word 輸出時，每段譯文外面包一組隱藏書籤 `_YCT_<語言>_<原文指紋>`（`src/utils/docxUpdate.ts`）。
+客戶改了某段中文再上傳：指紋對不上的段落拿掉舊譯文重翻，其他段落原樣保留，畫面列出重翻了哪幾段。
+已購買額度的帳號、要重翻的字數在 `UPDATE_FREE_CHARS`（預設 3,000）以內：不扣額度（每 24 小時最多 20 次）。
+「只留譯文」的輸出沒有中文可改，不適用；Excel、PowerPoint 還沒有做。
+
 想看每個人的每日用量：D1 → 你的資料庫 → Console，輸入
 `SELECT * FROM api_usage ORDER BY day DESC, n DESC LIMIT 50;`
 
@@ -195,6 +211,7 @@ src/App.tsx                      翻譯頁畫面
 src/index.css                    樣式
 src/hooks/useTranslation.ts      呼叫 /api/translate、分批、標籤修復
 src/utils/documentProcessors.ts  各種檔案格式的處理
+src/utils/docxUpdate.ts          Word 更新翻譯（書籤指紋、舊版輸出辨識）
 src/utils/__tests__/             自動測試
 src/components/                  登入、管理員、歷史紀錄等視窗
 src/firebase.ts                  Firebase 初始化

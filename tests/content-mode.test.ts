@@ -117,7 +117,7 @@ async function runDocx(mode?: ContentMode) {
 describe('processDocx：原文與譯文之間、對照表', () => {
   it('換行前留一個空白，複製文字時原文和譯文不會黏在一起', async () => {
     const { xml } = await runDocx();
-    expect(xml).toContain('<w:t>廠商</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t><w:br/></w:r>');
+    expect(xml).toMatch(/<w:t>廠商<\/w:t><\/w:r><w:bookmarkStart [^>]*\/><w:r><w:t xml:space="preserve"> <\/w:t><w:br\/><\/w:r>/);
     expect(xml).not.toMatch(/廠商<\/w:t><\/w:r><w:r><w:br\/>/);
   });
 

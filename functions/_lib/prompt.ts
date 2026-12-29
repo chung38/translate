@@ -287,3 +287,33 @@ ${addressPart}
 文件段落：
 ${JSON.stringify(texts)}`;
 }
+
+// ─── 比對（更新翻譯，舊版輸出用）──────────────────────────────────────────
+// 客戶拿翻好的雙語檔改了某幾段中文再上傳，但檔案是舊版輸出、沒有書籤可以比對：
+// 送「原文＋現在的譯文」，請模型只回哪幾筆的譯文已經對不上原文。不回任何譯文。
+export function parseMatchRequest(body: any): { ok: true; req: { items: ReviewItem[]; industry: string }; chars: number } | { ok: false; message: string } {
+  const items = body?.items;
+  if (!Array.isArray(items) || !items.length || items.length > MAX_REVIEW_ITEMS
+      || !items.every((it: any) => it && typeof it.source === 'string' && typeof it.translation === 'string')) {
+    return { ok: false, message: '無效的請求內容（items）' };
+  }
+  if (items.some((it: ReviewItem) => it.source.length > MAX_CHARS_PER_TEXT || it.translation.length > MAX_CHARS_PER_TEXT)) {
+    return { ok: false, message: '有段落太長，超過單段處理上限。' };
+  }
+  const chars = items.reduce((n: number, it: ReviewItem) => n + it.source.length + it.translation.length, 0);
+  if (chars > MAX_CHARS_PER_CALL) return { ok: false, message: '文本內容過長，超過系統單次處理限制。' };
+  return { ok: true, req: { items: items.map((it: ReviewItem) => ({ source: it.source, translation: it.translation })), industry: cleanIndustry(body.industry) }, chars };
+}
+
+export function buildMatchPrompt({ items, industry }: { items: ReviewItem[]; industry: string }): string {
+  const industryContext = industry ? `（「${industry}」行業）` : '';
+  const list = items.map((it, i) => ({ i, src: it.source, tgt: it.translation }));
+  return `你是翻譯比對員${industryContext}。下面每一筆是中文原文 (src) 和之前翻好的外文譯文 (tgt)。客戶可能改過其中幾筆的中文，但譯文還是舊的。
+請逐筆判斷：譯文是否仍然完整對應「現在的」原文？
+- 不符合：原文多了、少了或改了內容（數字、日期、人名、地點、動作、否定、條件），譯文沒有跟著改。
+- 符合：意思都對得上，只是用詞可以更好、語序不同，或人名寫法不同但指的是同一個人。
+只回傳 JSON：{"changed":[不符合的編號]}，全部符合就回傳 {"changed":[]}。
+
+待比對內容：
+${JSON.stringify(list)}`;
+}
