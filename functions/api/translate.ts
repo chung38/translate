@@ -4,7 +4,8 @@
 // 所以這個 API 只能拿來翻譯。每次呼叫依序檢查：
 //   1. 已登入、Email 已驗證
 //   2. 帳號沒被停用
-//   3. 帶著有效的工作單（X-Job-Id，開始翻譯每份檔案時由 /api/jobs 發出並扣額度）
+//   3. 帶著有效的工作單（X-Job-Id，開始翻譯每份檔案時由 /api/jobs 發出並扣額度），
+//      而且這張工作單的字數、次數、語言都沒超出（免費試用每份檔案字數較少）；資料庫出錯時擋下
 //      沒接 D1 時退回舊方式：比對 Firestore 的額度與翻譯紀錄筆數
 //   4. 每人每日次數上限（管理員不限）
 // 共用的程式在 functions/_lib/。
@@ -15,7 +16,7 @@ import type { Env } from '../_lib/env';
 import { jsonFor, errorBody, corsHeaders } from '../_lib/http';
 import { authenticate } from '../_lib/auth';
 import { loadMe } from '../_lib/account';
-import { freeQuota, useJob } from '../_lib/credits';
+import { freeFileChars, freeQuota, markJobSucceeded, tierOf, useJob, wanChars, type JobCheck } from '../_lib/credits';
 import { pruneUsage, takeDailySlot } from '../_lib/limits';
 import { callModel, isQuotaExhausted, pickProvider, REVIEW_SYSTEM_PROMPT } from '../_lib/model';
 import { buildReviewPrompt, buildTranslatePrompt, parseReviewRequest, parseTranslateRequest } from '../_lib/prompt';
@@ -51,30 +52,37 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   }
 
   let prompt: string;
-  let parsed: { chars: number };
+  let parsed: { chars: number; languages: string[] };
   if (isReview) {
     const r = parseReviewRequest(body);
     if (!('req' in r)) return json(errorBody(r.message), 400);
     prompt = buildReviewPrompt(r.req);
-    parsed = r;
+    parsed = { chars: r.chars, languages: [r.req.language] };
   } else {
     const r = parseTranslateRequest(body);
     if (!('req' in r)) return json(errorBody(r.message), r.message.includes('重新整理') ? 403 : 400);
     prompt = buildTranslatePrompt(r.req);
-    parsed = r;
+    parsed = { chars: r.chars, languages: r.req.languages };
   }
 
   // ── 3. 額度：每份檔案要有工作單 ────────────────────────────────────────
-  if (env.DB && me.credit) {
-    const jobId = request.headers.get('X-Job-Id') || '';
+  // 有接 D1 卻讀不到額度、或檢查工作單出錯：擋下並請瀏覽器稍後重試（503 會自動排隊重試），
+  // 不能放行，否則資料庫一出問題就變成不扣額度、不限字數。
+  let jobId = '';
+  let firstSuccessPending = false;
+  if (env.DB) {
+    if (!me.credit) return json(errorBody('暫時無法確認額度，正在重試…', 'CREDIT_UNAVAILABLE'), 503);
+    jobId = request.headers.get('X-Job-Id') || '';
     if (!jobId) return json(errorBody('網站已更新，請重新整理頁面後再翻譯。'), 403);
-    let ok = true;
+    let check: JobCheck;
     try {
-      ok = await useJob(env.DB, user.uid, jobId, parsed.chars);
+      check = await useJob(env.DB, user.uid, jobId, parsed.chars, parsed.languages);
     } catch (e) {
-      console.error('檢查工作單失敗，本次放行：', e);
+      console.error('檢查工作單失敗：', e);
+      return json(errorBody('暫時無法確認翻譯授權，正在重試…', 'CREDIT_UNAVAILABLE'), 503);
     }
-    if (!ok) return json(errorBody('這份檔案的翻譯授權已失效（超過 12 小時，或這份檔案的翻譯量超過上限），請重新按「開始翻譯」。'), 403);
+    if (check.ok === false) return json(errorBody(jobErrorMessage(check.reason, tierOf(me.credit, me.admin, freeQuota(env)), freeFileChars(env)), 'JOB_INVALID'), 403);
+    firstSuccessPending = check.firstSuccessPending;
   } else {
     const p = me.profile;
     const quota = p?.quota ?? freeQuota(env);
@@ -97,7 +105,11 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   try {
     const upstream = await callModel(provider, prompt, isReview ? REVIEW_SYSTEM_PROMPT : undefined);
     const text = await upstream.text();
-    if (upstream.ok) return new Response(text, { status: 200, headers });
+    if (upstream.ok) {
+      // 這份檔案第一次翻譯成功：之後失敗就不退額度（12 小時內重試同一份檔案仍然不扣）
+      if (firstSuccessPending && env.DB) context.waitUntil(markJobSucceeded(env.DB, jobId).catch(e => console.error('記錄翻譯成功失敗：', e)));
+      return new Response(text, { status: 200, headers });
+    }
 
     // 金鑰錯誤或沒有權限，跟「使用者沒登入」(401) 分開，免得前端誤會
     if (upstream.status === 401 || upstream.status === 403) {
@@ -126,6 +138,17 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     return json(errorBody(err?.message || '翻譯請求失敗，請稍後重試。'), 500);
   }
 };
+
+function jobErrorMessage(reason: Exclude<JobCheck, { ok: true }>['reason'], tier: 'free' | 'paid', perFile: number): string {
+  switch (reason) {
+    case 'expired': return '這份檔案開始翻譯已超過 12 小時，請重新按「開始翻譯」。';
+    case 'lang': return '這份檔案開始翻譯時沒有選這個語言，請重新按「開始翻譯」。';
+    case 'cap': return tier === 'free'
+      ? `這份檔案超過免費試用的翻譯量（每份檔案約 ${wanChars(perFile)}字），可以把檔案拆小再翻，或聯絡我們加購額度。`
+      : '這份檔案的翻譯量超過單份上限，請把檔案拆小後再翻。';
+    default: return '這份檔案的翻譯授權已失效，請重新按「開始翻譯」。';
+  }
+}
 
 export const onRequestOptions: PagesFunction<Env> = async ({ request, env }) =>
   new Response(null, { status: 204, headers: corsHeaders(env, request, 'POST, OPTIONS') });

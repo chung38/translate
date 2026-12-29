@@ -1,5 +1,6 @@
 // 額度、工作單、管理員調整（functions/_lib/credits.ts 與 /api/me、/api/jobs、/api/translate、/api/admin/credits）
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { fakeD1 } from './fake-d1';
 
 // 假的登入：Authorization: Bearer <uid>|<email>|<verified>
@@ -26,6 +27,11 @@ import { onRequestPost as translatePost } from '../functions/api/translate';
 import { onRequestGet as adminGet, onRequestPost as adminPost } from '../functions/api/admin/credits';
 
 const BASE = 'https://yicipass.com';
+const H = (s: string) => createHash('sha256').update(s).digest('hex');
+// /api/jobs 的 body：檔名、檔案指紋、語言
+const jb = (file: string, languages = ['越南文']) => ({ file, fileHash: H(file), languages });
+// startJob 的參數（付費上限）
+const sj = (file: string, charge: boolean) => ({ file, fileHash: H(file), languages: ['越南文'], charge, charCap: () => JOB_MAX_CHARS });
 const call = async (fn: any, env: any, path: string, opts: { token?: string; body?: unknown; method?: string; headers?: Record<string, string> } = {}) => {
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
@@ -60,23 +66,24 @@ describe('credits（D1）', () => {
   it('扣額度到 0 就擋；管理員不扣；工作單只能本人用、有次數與時間上限', async () => {
     const { db, sqlite } = fakeD1();
     await createCredit(db, 'a', 'a@x.tw', { quota: 2, used: 1 });
-    const j1 = await startJob(db, 'a', 'a.docx', true);
+    const j1 = await startJob(db, 'a', sj('a.docx', true));
     expect(j1.ok).toBe(true);
-    expect((await startJob(db, 'a', 'b.docx', true)).ok).toBe(false);
+    expect((await startJob(db, 'a', sj('b.docx', true))).ok).toBe(false);
     expect(await getCredit(db, 'a')).toMatchObject({ quota: 2, used: 2 });
 
-    const free = await startJob(db, 'a', 'admin.docx', false);   // 管理員：不扣
+    const free = await startJob(db, 'a', sj('admin.docx', false));   // 管理員：不扣
     expect(free.ok).toBe(true);
     expect((await getCredit(db, 'a'))!.used).toBe(2);
 
     const jobId = (j1 as { jobId: string }).jobId;
-    expect(await useJob(db, 'a', jobId)).toBe(true);
-    expect(await useJob(db, 'someone-else', jobId)).toBe(false);
-    expect(await useJob(db, 'a', jobId, Date.now() + 13 * 3600_000)).toBe(false);   // 過期
-    expect(await useJob(db, 'a', jobId, JOB_MAX_CHARS + 1)).toBe(false);   // 字數超過上限：整批拒絕、不記
-    expect(await useJob(db, 'a', jobId, 1000)).toBe(true);
+    const ok = (r: Awaited<ReturnType<typeof useJob>>) => r.ok;
+    expect(ok(await useJob(db, 'a', jobId))).toBe(true);
+    expect(await useJob(db, 'someone-else', jobId)).toEqual({ ok: false, reason: 'missing' });
+    expect(await useJob(db, 'a', jobId, 0, [], Date.now() + 13 * 3600_000)).toEqual({ ok: false, reason: 'expired' });   // 過期
+    expect(await useJob(db, 'a', jobId, JOB_MAX_CHARS + 1)).toEqual({ ok: false, reason: 'cap' });   // 字數超過上限：整批拒絕、不記
+    expect(ok(await useJob(db, 'a', jobId, 1000))).toBe(true);
     sqlite.prepare('UPDATE jobs SET calls = ? WHERE id = ?').run(JOB_MAX_CALLS, jobId);
-    expect(await useJob(db, 'a', jobId)).toBe(false);   // 次數用完
+    expect(await useJob(db, 'a', jobId)).toEqual({ ok: false, reason: 'cap' });   // 次數用完
   });
 
   it('管理員加額度、記錄付款、直接設定總額度，都留下紀錄', async () => {
@@ -115,7 +122,7 @@ describe('翻譯 API 流程', () => {
 
     expect((await call(meGet, env, '/api/me', { token })).body).toMatchObject({ enabled: true, quota: 2, used: 1, remaining: 1 });
 
-    const job = await call(jobsPost, env, '/api/jobs', { token, body: { file: '安全守則.docx' } });
+    const job = await call(jobsPost, env, '/api/jobs', { token, body: jb('安全守則.docx') });
     expect(job.status).toBe(200);
     expect(job.body).toMatchObject({ remaining: 0 });
 
@@ -137,7 +144,7 @@ describe('翻譯 API 流程', () => {
     const bad = await call(translatePost, env, '/api/translate', { token, body: { texts: ['安全第一'], languages: ['越南文'] }, headers: { 'X-Job-Id': 'fake' } });
     expect(bad.status).toBe(403);
 
-    const none = await call(jobsPost, env, '/api/jobs', { token, body: { file: 'b.docx' } });
+    const none = await call(jobsPost, env, '/api/jobs', { token, body: jb('b.docx') });
     expect(none.status).toBe(403);
     expect(none.body.error.message).toContain('額度已用完');
   });
@@ -147,7 +154,7 @@ describe('翻譯 API 流程', () => {
     stubFetch({ [uid]: { history: 0 } });
     const env = { DB: db, FIREBASE_PROJECT_ID: 'p', OPENAI_API_KEY: 'sk', OPENAI_REVIEW_MODEL: 'gpt-review-test' };
     const token = `${uid}|${uid}@x.tw|yes`;
-    const job = await call(jobsPost, env, '/api/jobs', { token, body: { file: '點檢表.docx' } });
+    const job = await call(jobsPost, env, '/api/jobs', { token, body: jb('點檢表.docx') });
     const headers = { 'X-Job-Id': job.body.jobId };
 
     const body = { mode: 'review', items: [{ source: '溫度不得超過80°C', translation: 'Nhiệt độ có thể vượt quá 8°C' }], languages: ['越南文'], industry: '食品' };
@@ -174,7 +181,7 @@ describe('翻譯 API 流程', () => {
     const env = { DB: db, FIREBASE_PROJECT_ID: 'p', OPENAI_API_KEY: 'sk', ADMIN_EMAILS: `${boss}@x.tw` };
     expect((await call(meGet, env, '/api/me', { token: `${paid}|${paid}@x.tw|yes` })).body).toMatchObject({ quota: 30, used: 4, admin: false });
     const t = `${boss}|${boss}@x.tw|yes`;
-    for (let i = 0; i < 4; i++) expect((await call(jobsPost, env, '/api/jobs', { token: t, body: { file: `f${i}` } })).status).toBe(200);
+    for (let i = 0; i < 4; i++) expect((await call(jobsPost, env, '/api/jobs', { token: t, body: jb(`f${i}`) })).status).toBe(200);
     expect((await call(meGet, env, '/api/me', { token: t })).body).toMatchObject({ admin: true, used: 0 });
   });
 

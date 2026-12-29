@@ -6,7 +6,8 @@ import { createCredit, freeQuota, getCredit, type Credit } from './credits';
 export interface Me {
   admin: boolean;
   pendingDeletion: boolean;
-  credit: Credit | null;     // null：沒接 D1 或讀取失敗，這時退回舊的檢查方式
+  credit: Credit | null;     // null：沒接 D1（退回舊的檢查方式）或讀取失敗（creditError）
+  creditError: boolean;      // 有接 D1 但讀不到額度：翻譯要擋下，不能退回舊方式放行
   profile: Profile | null;
 }
 
@@ -15,15 +16,17 @@ export async function loadMe(env: Env, user: User, idToken: string): Promise<Me>
   const profile = await getProfile(user.uid, idToken, env.FIREBASE_PROJECT_ID);
   const admin = isAdmin(env, user, profile?.isAdmin ?? false);
   let credit: Credit | null = null;
+  let creditError = false;
   if (env.DB) {
     try {
       credit = await getCredit(env.DB, user.uid)
-        ?? await createCredit(env.DB, user.uid, user.email ?? null, { quota: profile?.quota ?? freeQuota(env), used: profile?.used ?? 0 });
+        ?? await createCredit(env.DB, user.uid, user.email ?? null, { quota: profile?.quota ?? freeQuota(env), used: profile?.used ?? 0 }, Date.now(), freeQuota(env));
     } catch (e) {
       console.error('讀取額度失敗：', e);
+      creditError = true;
     }
   }
-  return { admin, pendingDeletion: !!profile?.pendingDeletion, credit, profile };
+  return { admin, pendingDeletion: !!profile?.pendingDeletion, credit, creditError, profile };
 }
 
 export const summary = (me: Me) => ({

@@ -40,6 +40,7 @@ import { DeletedModal } from './components/DeletedModal';
 import { UserProfile } from './types';
 import { useTranslation, setTranslationJob, setTranslationReview } from './hooks/useTranslation';
 import { api, errorMessage, type Credit } from './utils/api';
+import { inspectFile, type Preflight } from './utils/filePreflight';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
 import { processDocx, processExcel, processPdf, processPptx } from './utils/documentProcessors';
 import type { PptxLayoutMode, PdfLayoutMode, ContentMode } from './utils/documentProcessors';
@@ -179,8 +180,17 @@ export default function App() {
   const [outputs, setOutputs] = useState<OutputFile[]>([]);   // 這次翻好的檔案，可以重複下載
   // 伺服器上的額度（functions/api/me.ts）。enabled = false 時退回舊的 Firestore 算法
   const [credit, setCredit] = useState<Credit | null>(null);
-  // 翻譯失敗後重試同一份檔案時沿用同一張工作單，不會重複扣額度
-  const jobIdsRef = useRef(new Map<string, string>());
+  // 每份放進來的檔案先檢查一次（打得開嗎、檔案指紋、估計字數），結果留著給「開始翻譯」用。
+  // 同一份檔案 12 小時內重試不會重複扣額度：由後端依檔案指紋判斷（functions/api/jobs.ts）
+  const preflightRef = useRef(new WeakMap<File, Promise<Preflight>>());
+  const getPreflight = (file: File) => {
+    let p = preflightRef.current.get(file);
+    if (!p) {
+      p = inspectFile(file).catch(() => ({ ok: false as const, message: `「${file.name}」打不開，請重新選一次檔案。` }));
+      preflightRef.current.set(file, p);
+    }
+    return p;
+  };
   const refreshCredit = async () => {
     if (!auth.currentUser) { setCredit(null); return; }
     try {
@@ -605,10 +615,11 @@ export default function App() {
       });
 
       if (newFiles.length > 0) {
+        const existingNames = new Set(files.map(f => f.name));
+        const uniqueNewFiles = newFiles.filter(f => !existingNames.has(f.name));
         setFiles(prev => {
-          const existingNames = new Set(prev.map(f => f.name));
-          const uniqueNewFiles = newFiles.filter(f => !existingNames.has(f.name));
-          return [...prev, ...uniqueNewFiles];
+          const names = new Set(prev.map(f => f.name));
+          return [...prev, ...uniqueNewFiles.filter(f => !names.has(f.name))];
         });
         
         if (hasLegacy) {
@@ -623,20 +634,21 @@ export default function App() {
         
         setStatus('idle');
 
-        newFiles.forEach(file => {
+        // 真的打開每份檔案檢查一次；打不開的（壞掉、副檔名改過、PDF 有密碼）當場拿掉，不會扣額度
+        uniqueNewFiles.forEach(file => {
           setUploadStatus(prev => ({ ...prev, [file.name]: 'uploading' }));
-          setUploadProgress(prev => ({ ...prev, [file.name]: 0 }));
-          
-          let progress = 0;
-          const interval = setInterval(() => {
-            progress += Math.random() * 30 + 10;
-            if (progress >= 100) {
-              progress = 100;
-              clearInterval(interval);
+          setUploadProgress(prev => ({ ...prev, [file.name]: 30 }));
+          getPreflight(file).then(r => {
+            if (r.ok) {
               setUploadStatus(prev => ({ ...prev, [file.name]: 'success' }));
+              setUploadProgress(prev => ({ ...prev, [file.name]: 100 }));
+              return;
             }
-            setUploadProgress(prev => ({ ...prev, [file.name]: progress }));
-          }, 200);
+            setFiles(prev => prev.filter(f => f !== file));
+            setUploadStatus(prev => { const next = { ...prev }; delete next[file.name]; return next; });
+            setUploadProgress(prev => { const next = { ...prev }; delete next[file.name]; return next; });
+            setError(prev => (prev ? `${prev}\n${r.message}` : r.message));
+          });
         });
 
       } else if (hasLegacy) {
@@ -703,15 +715,7 @@ export default function App() {
     const quota = userProfile?.quota || 2;
 
     if (serverQuota) {
-      const left = credit!.remaining ?? 0;
-      if (left <= 0) {
-        setError(`額度已用完（共 ${credit!.quota} 份），請聯絡我們加購額度`);
-        return;
-      }
-      if (files.length > left) {
-        setError(`剩餘額度 ${left} 份，請減少上傳檔案數量`);
-        return;
-      }
+      // 額度由後端判斷：12 小時內重試同一份檔案不會再扣，所以剩 0 份時重試失敗的檔案也要放行
     } else if (!isAdmin) {
       if (dbHistory.length >= quota) {
         setError(`額度已達上限 (${quota}份檔案)，請升級以繼續使用`);
@@ -755,21 +759,26 @@ export default function App() {
           if (currentStatus) setStatus(currentStatus);
         };
 
+        let jobId: string | null = null;
         try {
-          // 每份檔案先向後端開一張工作單（扣 1 份額度）；同一份檔案重試時沿用
-          const jobKey = `${currentFile.name}|${currentFile.size}|${currentFile.lastModified}|${selectedLanguages.join(',')}`;
-          let jobId = jobIdsRef.current.get(jobKey) || null;
-          if (!jobId) {
-            const r = await api<{ jobId: string | null } & Partial<Credit>>('/api/jobs', { method: 'POST', body: JSON.stringify({ file: currentFile.name }) });
-            if (!r.ok) {
-              const err = new Error(errorMessage(r.data, '無法開始翻譯，請稍後再試'));
-              if (r.status === 403) (err as Error & { stopAll?: boolean }).stopAll = true;   // 額度用完或帳號停用：後面的檔案也不用試了
-              throw err;
-            }
-            jobId = r.data.jobId;
-            if (jobId) jobIdsRef.current.set(jobKey, jobId);
-            if (r.data.enabled) setCredit(prev => ({ ...(prev as Credit), ...r.data } as Credit));
+          // 先確認檔案打得開，再向後端開一張工作單（扣 1 份額度）。
+          // 同一份檔案 12 小時內還有沒結束的工作單：後端沿用，不再扣（失敗、重新整理、當掉後重試都一樣）
+          const pre = await getPreflight(currentFile);
+          if (!pre.ok) throw new Error(pre.message);
+          const r = await api<{ jobId: string | null; reused?: boolean } & Partial<Credit>>('/api/jobs', {
+            method: 'POST',
+            body: JSON.stringify({ file: currentFile.name, fileHash: pre.hash, languages: selectedLanguages, chars: pre.chars }),
+          });
+          if (!r.ok) {
+            const err = new Error(errorMessage(r.data, '無法開始翻譯，請稍後再試'));
+            const code = (r.data as { error?: { code?: string } })?.error?.code;
+            // 帳號停用、網站要重新整理：後面的檔案也不用試了。額度不足、檔案太大只影響這一份
+            if (r.status === 403 && code !== 'NO_CREDIT') (err as Error & { stopAll?: boolean }).stopAll = true;
+            throw err;
           }
+          jobId = r.data.jobId;
+          if (r.data.reused) setStatusMessage(`正在處理第 ${i + 1} / ${filesToProcess.length} 份文件: ${currentFile.name}（12 小時內重試，不再扣額度）`);
+          if (r.data.enabled) setCredit(prev => ({ ...(prev as Credit), ...r.data } as Credit));
           setTranslationJob(jobId);
 
           let results: { blob: Blob, name: string }[] = [];
@@ -799,14 +808,21 @@ export default function App() {
           }
 
           succeededCount++;
-          jobIdsRef.current.delete(jobKey);
+          // 翻好了：結束工作單（之後再翻同一份算新的一份）
+          if (jobId) void api('/api/jobs', { method: 'POST', body: JSON.stringify({ action: 'done', jobId }) }).catch(() => {});
           setFiles(prev => prev.filter(f => f !== currentFile));
         } catch (fileErr) {
           console.error(`處理檔案 ${currentFile.name} 時發生錯誤:`, fileErr);
-          failedFiles.push({
-            name: currentFile.name,
-            reason: fileErr instanceof Error ? fileErr.message : '未知錯誤',
-          });
+          let reason = fileErr instanceof Error ? fileErr.message : '未知錯誤';
+          // 失敗或取消：一次都沒翻成功就退回額度；有翻成功過的，12 小時內重試這份檔案不再扣
+          if (jobId) {
+            try {
+              const rel = await api<{ refunded?: boolean; retryFreeUntil?: number | null }>('/api/jobs', { method: 'POST', body: JSON.stringify({ action: 'release', jobId }) });
+              if (rel.ok && rel.data.refunded) reason += '（這份沒有扣額度）';
+              else if (rel.ok && rel.data.retryFreeUntil) reason += '（12 小時內重新翻譯這份檔案不會再扣額度）';
+            } catch { /* 沒回報成功也沒關係：沒翻成功的 12 小時後會自動退回 */ }
+          }
+          failedFiles.push({ name: currentFile.name, reason });
           if ((fileErr as { stopAll?: boolean })?.stopAll) break;
         }
       }
@@ -1190,7 +1206,7 @@ export default function App() {
                           <div className="flex items-center gap-2">
                             <span className="tag tag--signal flex items-center gap-1">
                               <CheckCircle2 className="w-3 h-3" />
-                              上傳成功
+                              檔案正常
                             </span>
                             <button 
                               onClick={() => removeFile(idx)}
@@ -1369,7 +1385,7 @@ export default function App() {
                     {status === 'idle' && (
                       <>
                         <span className="truncate">
-                          {isUploading ? '檔案上傳中...' : files.length === 0 ? '先放檔案' : selectedLanguages.length === 0 ? '先選語言' : '🚀 開始翻譯'}
+                          {isUploading ? '檢查檔案中...' : files.length === 0 ? '先放檔案' : selectedLanguages.length === 0 ? '先選語言' : '🚀 開始翻譯'}
                         </span>
                       </>
                     )}
