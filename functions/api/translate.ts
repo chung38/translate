@@ -107,7 +107,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     const text = await upstream.text();
     if (upstream.ok) {
       // 這份檔案第一次翻譯成功：之後失敗就不退額度（12 小時內重試同一份檔案仍然不扣）
-      if (firstSuccessPending && env.DB) context.waitUntil(markJobSucceeded(env.DB, jobId).catch(e => console.error('記錄翻譯成功失敗：', e)));
+      // 回應之前就記好，免得有人拿到譯文後馬上回報失敗、把額度退回去
+      if (firstSuccessPending && env.DB) {
+        try { await markJobSucceeded(env.DB, jobId); } catch (e) { console.error('記錄翻譯成功失敗：', e); }
+      }
       return new Response(text, { status: 200, headers });
     }
 
