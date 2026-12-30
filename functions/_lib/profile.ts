@@ -9,14 +9,17 @@ export interface Profile {
   isAdmin: boolean;
   pendingDeletion: boolean;
   quota: number | null;   // 管理員在 Firestore 設的額度（沒設是 null）
-  used: number;    // 已翻幾份（翻譯紀錄筆數）
+  used: number | null;    // 已翻幾份（翻譯紀錄筆數）；withCount = false 時沒查，是 null
 }
 
 const TTL = 60_000;   // 同一個人 1 分鐘內只查一次，一份文件會連續呼叫很多次
 const cache = new Map<string, { at: number; value: Profile }>();
 
-export async function getProfile(uid: string, idToken: string, projectId: string): Promise<Profile | null> {
-  const hit = cache.get(uid);
+// withCount：要不要另外數翻譯紀錄筆數（Firestore 的計數查詢另外算讀取次數）。
+// 只有第一次建立額度帳戶、或沒接 D1 時才需要；平常翻譯只要看角色與停用標記，少讀一次。
+export async function getProfile(uid: string, idToken: string, projectId: string, withCount = true): Promise<Profile | null> {
+  const key = withCount ? uid : `${uid}|doc`;
+  const hit = cache.get(key) ?? (withCount ? undefined : cache.get(uid));
   if (hit && Date.now() - hit.at < TTL) return hit.value;
 
   const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${FIRESTORE_DB}/documents/users/${encodeURIComponent(uid)}`;
@@ -24,7 +27,7 @@ export async function getProfile(uid: string, idToken: string, projectId: string
   try {
     const [docRes, countRes] = await Promise.all([
       fetch(docUrl, { headers, signal: AbortSignal.timeout(5000) }),
-      fetch(`${docUrl}:runAggregationQuery`, {
+      !withCount ? Promise.resolve(null) : fetch(`${docUrl}:runAggregationQuery`, {
         method: 'POST',
         headers,
         signal: AbortSignal.timeout(5000),
@@ -36,12 +39,15 @@ export async function getProfile(uid: string, idToken: string, projectId: string
         }),
       }),
     ]);
-    if (!docRes.ok || !countRes.ok) return null;
+    if (!docRes.ok || (countRes && !countRes.ok)) return null;
 
     const f = ((await docRes.json()) as any)?.fields ?? {};
-    const agg = (await countRes.json()) as any[];
-    const used = Number(agg?.[0]?.result?.aggregateFields?.n?.integerValue);
-    if (!Number.isFinite(used)) return null;
+    let used: number | null = null;
+    if (countRes) {
+      const agg = (await countRes.json()) as any[];
+      used = Number(agg?.[0]?.result?.aggregateFields?.n?.integerValue);
+      if (!Number.isFinite(used)) return null;
+    }
 
     const q = Number(f.quota?.integerValue ?? f.quota?.doubleValue);
     const value: Profile = {
@@ -50,7 +56,7 @@ export async function getProfile(uid: string, idToken: string, projectId: string
       quota: Number.isFinite(q) ? q : null,
       used,
     };
-    cache.set(uid, { at: Date.now(), value });
+    cache.set(key, { at: Date.now(), value });
     return value;
   } catch {
     return null;

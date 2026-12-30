@@ -79,7 +79,7 @@
 | D1 資料庫 `DB` | Cloudflare → translate → Settings → Bindings → Add → D1 database，變數名稱填 `DB`（舊介面在 Settings → Functions） | 記錄額度、付款紀錄、每日翻譯次數、瀏覽人數。沒接的話額度退回舊方式（Firestore）、不限次數、不顯示人數 |
 | `ADMIN_EMAILS` | Variables and Secrets | 管理員的 Email，多個用逗號分隔。後端只認這裡；沒設時暫時沿用 Firestore 的角色（使用者有機會自己改，請務必設定） |
 | `FREE_QUOTA` | 同上，選填 | 新帳號免費幾份，預設 2。改了要一起改 `public/terms.html` 第六點 |
-| `FREE_FILE_CHARS` | 同上，選填 | 免費試用每份檔案（每種語言）最多幾個字，預設 50000 |
+| `FREE_FILE_CHARS` | 同上，選填 | 免費試用每份檔案（每種語言）最多幾個字，預設 50000。改了要一起改 `public/terms.html` 第六點 |
 | `VISIT_SALT` | Variables and Secrets，選填 | 計算瀏覽人數時打亂訪客資料用的隨機字串，隨便打一串英數字即可 |
 | Firebase 前端設定（apiKey 等） | `firebase-applet-config.json` | 這是公開設定，放在程式裡沒關係。資料安全靠 `firestore.rules` |
 | 誰是管理員 | Firebase Console → Firestore → `users/{uid}` 的 `role` 欄位設成 `admin` | 前端不能自己改成管理員，規則會擋 |
@@ -133,7 +133,7 @@ npm run dev        # 只改畫面、要即時更新時用：http://localhost:517
 - **失敗退回**：一次翻譯都沒成功就失敗或取消，網頁回報 release，後端退回 1 份（`ledger` 記 `refund`）；沒回報的（當掉、關掉頁面），12 小時後打開網站或清理工作單時自動退。有翻成功過的不退，但 12 小時內重試不扣。
 - **工作單限制**：只限本人、12 小時內、最多 3000 次呼叫，只能翻開始時選的語言。字數上限：付費帳號每張 300 萬字；免費試用（總額度沒超過 `FREE_QUOTA`）每份檔案每種語言約 5 萬字（`FREE_FILE_CHARS`），工作單上限 = 5 萬 × 語言數 × 2.5。免費試用的檔案估計超過 5 萬字時，開工作單前就擋下、不扣。
 - **一個信箱只領一次免費額度**：建立帳戶時把 Email 整理過（全部小寫、去掉 `+後綴`，Gmail 再去掉點）存在 `accounts.email_key`；同一個信箱已經有帳戶、或是常見的拋棄式信箱，就不給免費的份數（管理員另外加的照給）。
-- **資料庫出錯時擋下**：有接 D1 卻讀不到額度、或檢查工作單出錯，翻譯 API 回 503（網頁會自動排隊重試），不會退回舊方式放行。每日次數上限出錯時仍然不限制。
+- **資料庫出錯時擋下**：有接 D1 卻讀不到額度、或檢查工作單出錯，翻譯 API 回 503（網頁會自動排隊重試），不會退回舊方式放行。每日次數上限出錯時也一樣擋下（503，網頁自動重試）。
 - **管理員**：`ADMIN_EMAILS` 裡的人翻譯不扣額度、不受每日上限。
 - **舊帳號搬家**：每個人第一次使用新版時，自動用他在 Firestore 的舊額度（`quota`）和翻譯紀錄筆數建立帳戶。上線後請到管理後台看一次大家的額度是否正確。
 - **管理後台**：每位用戶旁邊的「調整」可以「記錄付款」（份數＋金額＋備註）、「加額度」或「設定總額度」，下面會列出這個人所有的額度變動紀錄。付款功能串好之後，付款成功也會寫進同一份紀錄。
@@ -177,16 +177,27 @@ Excel 放在隱藏的工作表 `_YCT`，PowerPoint 放在檔案裡的自訂 XML 
 想看每個人的每日用量：D1 → 你的資料庫 → Console，輸入
 `SELECT * FROM api_usage ORDER BY day DESC, n DESC LIMIT 50;`
 
+## 首頁資料載入（快取）
+
+- 首頁讀 GitHub Pages 上的 JSON 時**不加時間參數**，用 `fetch(..., { cache: 'no-cache' })`：瀏覽器每次都會問一下有沒有新版，沒變就回 304、不重新下載，資料一更新就拿到新的。
+- 文宣目錄 `catalog.json`（約 0.9MB，壓縮後約 140KB）只在用得到時才載入：開在文宣、搜尋或分享連結時馬上載；開在翻譯頁時，等頁面載好、瀏覽器空閒約 3 秒後才在背景載。
+- 文宣檢視頁 `view.html` 一樣不加時間參數；原圖還沒下載好之前先顯示模糊的縮圖和「原圖載入中…」，PDF 也有載入中提示。
+
+## 找不到頁面（404）
+
+`public/404.html`：打錯網址（例如 `/pricing`）會回 404 和這一頁，不再顯示首頁。Cloudflare Pages 只要有 `404.html` 就會這樣處理；`/`、`/translate/`、`/view.html`、`/terms`、`/privacy` 照常。
+
 ## 服務條款與隱私權政策
 
 - 網址：`/terms`、`/privacy`，檔案在 `public/terms.html`、`public/privacy.html`。
 - 連結出現在：翻譯頁「開始翻譯」下方、登入視窗、工具頁最下面。
 - 聯絡信箱寫的是 `service@yicipass.com`：請在 Cloudflare → yicipass.com → Email → Email Routing 把它轉寄到你的信箱。
 - 內容有改（例如免費份數、退費規則、換翻譯服務商）時，要記得一起更新這兩頁和上面的「最後更新」日期。
+- 2026/12/30 依當時的程式更新：免費試用每份約 5 萬字（`FREE_FILE_CHARS`）、一個信箱只領一次免費額度、12 小時內同一份不重扣、失敗退回、更新翻譯的免費條件（3,000 字、24 小時 20 次）、翻完再校對、檔案指紋與工作單 7 天、譯文檔裡的隱藏資訊。改了這些數字（Cloudflare 的設定或 `functions/_lib/credits.ts`）要一起改條款第六點；翻譯頁按鈕下方「新帳號免費試用」的預設數字在 `src/App.tsx` 的 `FREE_TRIAL_DEFAULT`（登入後改用 `/api/me` 回的實際設定）。
 
 ## 網站瀏覽人數
 
-標頭右上角顯示「👀 今日 N 人・累計 M 人次」，由 `functions/api/visit.ts` 計算，存在 D1 資料庫：
+由 `functions/api/visit.ts` 計算，存在 D1 資料庫。**預設不公開顯示**（人數少時會讓第一次來的顧客擔心）：網址後面加上 `#stats`（例如 `https://yicipass.com/#stats`）才會在右上角顯示「👀 今日 N 人・累計 M 人次」，給自己看。
 
 - **今日人數**：同一天、同一個網路（IP）＋同一個瀏覽器只算 1 人，台灣時間 0 點歸零。重新整理、切換分頁都不會重複算。
 - **累計人次**：每人每天算一次，一直往上加。
@@ -202,7 +213,7 @@ SELECT substr(k, 10) AS 日期, n AS 人數 FROM site_stats WHERE k LIKE 'visito
 SELECT substr(k, 7) AS 日期, n AS 開啟次數 FROM site_stats WHERE k LIKE 'views:2%' ORDER BY k DESC LIMIT 30;
 ```
 
-不想公開顯示、只要自己看：把 `index.html` 裡「瀏覽人數」那段的 `el.hidden = false;` 刪掉即可，後台照樣記錄。
+想改回公開顯示：把 `index.html` 裡「瀏覽人數」那段的 `SHOW_VISITS` 改成 `true`。
 
 ## 目前已知的缺口
 

@@ -1,7 +1,7 @@
 // ─── 每人每日次數上限 ─────────────────────────────────────────────────────
 // 一份文件會分成很多批送出，每批算 1 次（56 頁的掃描 PDF 約 100～150 次）。
 // 日期用台灣時間，每天 0 點重新計算；只有放行的那次才會加 1。
-// 沒有接 D1 資料庫（env.DB）或資料庫出錯時不限制。
+// 沒有接 D1 資料庫（env.DB）時不限制；有接卻出錯時回 error，翻譯 API 會請瀏覽器稍後重試（不放行）。
 export const DEFAULT_DAILY_LIMIT = 2000;
 const readyDbs = new WeakSet<object>();   // 已確認有 api_usage 資料表的資料庫
 
@@ -11,7 +11,7 @@ export async function takeDailySlot(
   env: { DB?: D1Database; DAILY_LIMIT?: string },
   uid: string,
   now = Date.now()
-): Promise<{ ok: boolean; used?: number; limit: number } | null> {
+): Promise<{ ok: boolean; used?: number; limit: number; error?: boolean } | null> {
   const db = env.DB;
   if (!db) return null;
   const limit = Number(env.DAILY_LIMIT) || DEFAULT_DAILY_LIMIT;
@@ -30,8 +30,8 @@ export async function takeDailySlot(
     return row ? { ok: true, used: row.n, limit } : { ok: false, limit };
   } catch (e) {
     readyDbs.delete(db);   // 下次重新確認資料表
-    console.error('每日次數檢查失敗，本次不限制：', e);
-    return null;
+    console.error('每日次數檢查失敗，本次先擋下：', e);
+    return { ok: false, limit, error: true };
   }
 }
 

@@ -377,6 +377,9 @@
   .notice b{display:block;margin-bottom:4px}
   .notice a{display:block;color:var(--ink);text-decoration:none;padding:4px 0;border-top:1px dashed #f0d79a}
   .notice small{display:block;color:var(--muted);font-size:11.5px}
+  .notice .mini{margin-top:6px}
+  .notice.seen{background:#f6f3ec;border-color:var(--line)}
+  .notice.seen summary{cursor:pointer;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -394,7 +397,7 @@
 
   <div class="bar">
     <form class="search" id="form" role="search">
-      <input id="q" type="search" placeholder="全站搜尋：毒品、製造業、看護、1955…" autocomplete="off" enterkeyhint="search">
+      <input id="q" type="search" placeholder="全站搜尋：交通、防詐騙、製造業、看護、1955…" autocomplete="off" enterkeyhint="search">
       <button type="button" id="clear" title="清除">✕</button>
     </form>
     <div class="filters" id="filters" hidden></div>
@@ -433,8 +436,9 @@
 <script>
 // 文宣、新聞、法規等資料由 chung38/migrant-poster-hub 的 GitHub Actions 每天更新，網頁直接讀那邊的 JSON 與縮圖
 const DATA = 'https://chung38.github.io/migrant-poster-hub/';
-const LANG_NAMES = { zh:'中文', vi:'越南', id:'印尼', th:'泰國', en:'英/菲', multi:'多國語' };
-const FLAGS = { zh:'🇹🇼', vi:'🇻🇳', id:'🇮🇩', th:'🇹🇭', en:'🇵🇭', multi:'🌐' };
+const LANG_NAMES = { zh:'中文', vi:'越南', id:'印尼', th:'泰國', en:'英文', multi:'多國語' };
+// 英文版多半給菲律賓移工看，但英文不是只有菲律賓用，所以不用國旗
+const FLAGS = { zh:'🇹🇼', vi:'🇻🇳', id:'🇮🇩', th:'🇹🇭', en:'🔤', multi:'🌐' };
 const LANG_ORDER = ['zh','vi','id','th','en','multi'];
 const FILTER_KEYS = ['q','cat','agency','lang','type','fav'];
 const PAGE = 30;
@@ -456,6 +460,16 @@ function saveFav(){ try { localStorage.setItem('yici-fav', JSON.stringify(FAV));
 const isFav = gid => FAV.includes(gid);
 function toggleFav(gid){ FAV = isFav(gid) ? FAV.filter(x => x !== gid) : [gid, ...FAV]; saveFav(); toast(isFav(gid) ? '已加入收藏 ❤️' : '已取消收藏'); }
 function updateFavDot(){}
+
+// ---------- 顯示用標題 ----------
+// 勞動部文宣標題都是「LINE@移點通-【……】-多國語言版」：卡片上只留括號裡的字（搜尋仍然用完整標題）
+function showTitle(t){
+  let x = String(t || '').trim();
+  const core = x.replace(/^LINE@?移點通\s*[-－—:：]?\s*/i, '').replace(/\s*[-－—]\s*多國語(言)?版\s*$/, '');
+  const m = core.match(/^【([^】]{2,})】$/);
+  x = m ? m[1] : core;
+  return x || String(t || '');
+}
 
 // ---------- 把各語言版本合成一組 ----------
 function baseTitle(t){ return String(t).split('－')[0].trim(); }
@@ -486,13 +500,17 @@ function buildGroups(items){
     arr.sort((a,b) => langRank(a) - langRank(b));
     const langs = [...new Set(arr.flatMap(effLangs))];
     const categories = [...new Set(arr.flatMap(i => i.categories))];
+    // 主類別：各語言版本裡最常見、而且不是「其他」的（外文版的關鍵字常對不到，不能只看第一個版本）
+    const tally = {};
+    for (const i of arr) if (i.primaryCategory && i.primaryCategory !== '其他') tally[i.primaryCategory] = (tally[i.primaryCategory] || 0) + 1;
+    const primaryCategory = Object.entries(tally).sort((a, b) => b[1] - a[1])[0]?.[0] || arr[0].primaryCategory;
     return {
       gid: hashId(key),
       title: arr[0].groupTitle || (arr.length > 1 ? baseTitle(arr[0].title) : arr[0].title),
       items: arr, cover: arr.find(i => i.thumb) || arr[0], langs, categories,
-      primaryCategory: arr[0].primaryCategory, agency: arr[0].agency, sourcePage: arr[0].sourcePage,
+      primaryCategory, agency: arr[0].agency, sourcePage: arr[0].sourcePage,
       date: arr.map(dateOf).sort().pop(), addedAt: arr.map(i => i.addedAt).sort().pop(),
-      text: fold(arr.map(i => [i.title, i.snippet, i.agency, i.sourceName, i.categories.join(' ')].join(' ')).join(' ') + ' ' + langs.map(l => LANG_NAMES[l]).join(' ')),
+      text: fold(arr.map(i => [i.title, i.groupTitle, i.snippet, i.agency, i.sourceName, i.categories.join(' ')].join(' ')).join(' ') + ' ' + langs.map(l => LANG_NAMES[l]).join(' ')),
     };
   }).sort((a,b) => b.date.localeCompare(a.date) || b.addedAt.localeCompare(a.addedAt));
 }
@@ -536,14 +554,21 @@ function thumbHtml(it){
   return it.thumb ? `<img loading="lazy" src="${esc(DATA + it.thumb)}" alt="" onerror="this.outerHTML='${typeLabel.replace(/"/g,'&quot;')}'">` : typeLabel;
 }
 function flagsOf(g){ return LANG_ORDER.filter(l => g.langs.includes(l)).map(l => `<span title="${LANG_NAMES[l]}">${FLAGS[l]}</span>`).join(''); }
+// 卡片右下角：幾種語言（多國語合輯 PDF 不算一種語言，另外標「＋合輯」）；同一語言有好幾張時寫「N 個版本」
+function countLabel(g){
+  const real = g.langs.filter(l => l !== 'multi').length;
+  const combo = g.langs.includes('multi') ? '＋合輯' : '';
+  return real >= 2 ? `${real} 種語言${combo}` : `${g.items.length} 個版本`;
+}
 function card(g){
   const isNew = Date.now() - new Date(g.addedAt).getTime() < 7*864e5;
   const one = g.items.length === 1 ? g.items[0] : null;
+  const title = showTitle(g.title);
   const open = one ? `<a class="thumb" href="${viewHref(one)}">` : `<button class="thumb" data-open="${g.gid}" aria-label="選擇語言">`;
   return `<article class="card">
-    ${open}${thumbHtml(g.cover)}${isNew?'<span class="badge-new">NEW</span>':''}${one?'':`<span class="badge-count">${g.items.length} 種語言</span>`}${one?'</a>':'</button>'}
+    ${open}${thumbHtml(g.cover)}${isNew?'<span class="badge-new">NEW</span>':''}${one?'':`<span class="badge-count">${countLabel(g)}</span>`}${one?'</a>':'</button>'}
     <div class="body">
-      <div class="title" title="${esc(g.title)}">${hl(g.title)}</div>
+      <div class="title" title="${esc(g.title)}">${hl(title)}</div>
       <div class="meta">${esc(g.agency)} · ${esc(g.date)}</div>
       <div class="langs">${flagsOf(g)}</div>
       <span class="tag">${catIcon(g.primaryCategory)} ${esc(g.primaryCategory)}</span>
@@ -561,7 +586,7 @@ function shareUrl(g){
   return g.items.length === 1 ? new URL(viewHref(g.items[0]), base).href : `${base}#open=${g.gid}`;
 }
 async function share(g){
-  const url = shareUrl(g), text = `${g.title}｜移次搞定`;
+  const url = shareUrl(g), text = `${showTitle(g.title)}｜移次搞定`;
   if (navigator.share) { try { await navigator.share({ title: text, url }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   window.open(`https://social-plugins.line.me/lineit/share?url=${encodeURIComponent(url)}&text=${encodeURIComponent(text)}`, '_blank', 'noopener');
 }
@@ -571,7 +596,7 @@ function toast(msg){ const t = document.getElementById('toast'); t.textContent =
 // ---------- 版本選單 ----------
 function openSheet(g){
   if (!g) return;
-  document.getElementById('sheet-title').textContent = g.title;
+  document.getElementById('sheet-title').textContent = showTitle(g.title);
   document.getElementById('sheet-meta').innerHTML = `${esc(g.agency)} · ${esc(g.date)} · <a href="${esc(g.sourcePage)}" target="_blank" rel="noopener">原網頁</a>`;
   document.getElementById('sheet-actions').innerHTML = `<button class="ib line" data-share="${g.gid}">LINE 分享</button><button class="ib ${isFav(g.gid)?'on':''}" data-fav="${g.gid}">${isFav(g.gid)?'♥ 已收藏':'♡ 收藏'}</button>`;
   document.getElementById('sheet-list').innerHTML = g.items.map(it => `
@@ -652,6 +677,16 @@ function newNotices(){
   const pol = (POLICY?.items || []).filter(p => /就業安定費|最低工資|基本工資|薪資|工資/.test(p.title))
     .map(p => ({ title: p.title, link: p.url, source: '勞動部政策法令', pubDate: p.date || p.seenAt || '' }));
   return [...pol, ...(WATCH?.items || [])].filter(n => (n.pubDate || '').slice(0, 10) > since);
+}
+// 看過、按了「知道了」的公告不再讓工具箱亮紅點（記在這支手機的瀏覽器；有更新的公告會再亮）
+const noticeKey = n => n.link || n.title;
+let NOTICE_SEEN = [];
+try { NOTICE_SEEN = JSON.parse(localStorage.getItem('yici-notice-seen') || '[]'); } catch { NOTICE_SEEN = []; }
+const unseenNotices = () => newNotices().filter(n => !NOTICE_SEEN.includes(noticeKey(n)));
+function markNoticesSeen(){
+  NOTICE_SEEN = [...new Set([...NOTICE_SEEN, ...newNotices().map(noticeKey)])].slice(-200);
+  try { localStorage.setItem('yici-notice-seen', JSON.stringify(NOTICE_SEEN)); } catch {}
+  document.getElementById('toolsdot').hidden = true;
 }
 
 // ---------- 共用：區塊外框（依內容類型上色，一眼分出文宣／聘僱／新聞／工具） ----------
@@ -832,8 +867,8 @@ function seaCompact(){
 }
 function seaHtml(){
   if (!SEA?.countries?.length) return '<p class="lead">東南亞新聞更新中…</p>';
-  return SEA.countries.map(c => `<div class="seac"><div class="seah"><span class="flag">${c.flag}</span><b>${esc(c.country)}</b><a href="${esc(c.home)}" target="_blank" rel="noopener">${esc(c.source)} ›</a></div>`
-    + (c.items.length ? `<ol class="sealist">${c.items.map(n => `<li>${seaTags(n)}<a href="${esc(n.url)}" target="_blank" rel="noopener">${hl(n.title)}</a><small>${[n.source && n.source !== c.source ? esc(n.source) : '', n.date ? slash(n.date) : '', n.desc ? esc(n.desc.slice(0, 70)) + '…' : ''].filter(Boolean).join('・')}</small></li>`).join('')}</ol>` : `<p class="lead">暫時抓不到這家報紙的新聞</p>`) + '</div>').join('');
+  return SEA.countries.map(c => `<div class="seac"><div class="seah"><span class="flag">${c.flag}</span><b>${esc(c.country)}</b><a href="${esc(c.home)}" target="_blank" rel="noopener">${esc(c.source)}${c.simplified ? '（網站為簡體字）' : ''} ›</a></div>`
+    + (c.items.length ? `<ol class="sealist">${c.items.map(n => `<li>${seaTags(n)}<a href="${esc(n.url)}" target="_blank" rel="noopener">${hl(n.title)}</a><small>${[n.source && n.source !== c.source ? esc(n.source) : '', n.date ? slash(n.date) : '', n.desc ? esc(n.desc.slice(0, 70)) + '…' : ''].filter(Boolean).join('・')}</small></li>`).join('')}</ol>` : `<p class="lead">${esc(c.note || '暫時抓不到這家報紙的新聞')}</p>`) + '</div>').join('');
 }
 function newsView(){
   return `<div class="pagehead" style="--k:${KIND.news.color}"><span class="kind">新聞</span><b>移工新聞</b></div>
@@ -1081,7 +1116,9 @@ function toolsView(){
     + `<div id="off">${panel('tool', '各國駐台辦事處', `<div class="list">${off}</div><p class="src-note">資料來源：<a href="${esc(INFO.officesSource)}" target="_blank" rel="noopener">移民署 各國駐華辦事處聯絡資訊表</a></p>`)}</div>`
     + `<div id="cal">${panel('tool', '宣導行事曆', `<div class="list">${evs}</div>` + sub('🌦️ 季節宣導重點') + `<div class="list">${sea}</div>`, '<span class="n">日期每年自動推算</span>')}</div>`
     + `<div id="nums">${panel('tool', '重要數字速查',
-        (notices.length ? `<div class="notice"><b>📢 勞動部有新公告，下列數字可能已調整，待確認更新</b>${notices.slice(0,4).map(n => `<a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}<small>${esc(n.source)}・${esc((n.pubDate||'').slice(0,10))}</small></a>`).join('')}</div>` : '')
+        (notices.length ? (unseenNotices().length
+          ? `<div class="notice"><b>📢 勞動部有新公告，下列數字可能已調整，待確認更新</b>${notices.slice(0,4).map(n => `<a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}<small>${esc(n.source)}・${esc((n.pubDate||'').slice(0,10))}</small></a>`).join('')}<button class="mini" data-notice-seen>知道了，不用再提醒</button></div>`
+          : `<details class="notice seen"><summary>📢 勞動部公告 ${notices.length} 則（已看過）</summary>${notices.slice(0,4).map(n => `<a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}<small>${esc(n.source)}・${esc((n.pubDate||'').slice(0,10))}</small></a>`).join('')}</details>`) : '')
         + `<div class="list"><table class="nums">${nums}</table></div><p class="src-note">數字以勞動部最新公告為準：${INFO.numbersSources.map(s => `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.name)}</a>`).join('、')}</p>`,
         `<span class="n">${esc(INFO.updated)} 更新</span>`)}</div>`
     + `<p class="legal"><a href="/terms">服務條款</a>・<a href="/privacy">隱私權政策</a>・<a href="mailto:service@yicipass.com">聯絡我們</a></p>`;
@@ -1097,6 +1134,8 @@ function searchView(){
   const steps = (GUIDES?.commonSteps || []).filter(s => hit(s.t + ' ' + s.d));
   const news = (NEWS?.items || []).filter(n => hit(n.title + ' ' + n.sources.map(s => s.title).join(' ')));
   const sea = seaItems().filter(n => hit(n.title + ' ' + (n.desc || '')));
+  // 搜尋「翻譯」「translate」之類：第一個結果放文件翻譯（首頁的翻譯工具）
+  const wantsTranslate = /翻譯|翻成|譯文|譯本|translat|dịch|terjemah|แปล/i.test(q) || (q.length <= 2 && /翻|譯/.test(q));
   const tools = [
     ...(hit('薪資 加班 加班費 試算 實領 時薪 勞保 健保 所得稅 扣款 國定假日 休息日 計算') ? [`<button class="li btnli" data-tab="tools" data-anchor="calc"><span class="ic">🧮</span><span class="tx"><b>薪資與加班費試算</b><small>輸入月薪與加班時數，算出加班費、勞健保、所得稅與實領</small></span><span class="no">›</span></button>`] : []),
     ...(INFO?.hotlines || []).filter(h => hit(`${h.no} ${h.name} ${h.desc}`)).map(h => `<a class="li" href="tel:${h.tel}"><span class="ic">${h.icon}</span><span class="tx"><b>${esc(h.name)}</b><small>${esc(h.desc)}</small></span><span class="no">${esc(h.no)}</span></a>`),
@@ -1113,10 +1152,11 @@ function searchView(){
   }
   const snip = t => { const f = fold(t), i = Math.max(0, f.indexOf(terms[0]) - 14); return (i ? '…' : '') + t.slice(i, i + 60).replace(/\n/g, ' ') + '…'; };
   const artRows = arts.slice(0, 8).map(({ id, pt, a }) => `<button class="li btnli" data-guide="${id}"><span class="ic">📖</span><span class="tx"><b>${esc(pt.law.length > 24 ? pt.heading : pt.law)} 第 ${esc(a.no)} 條</b><small>${hl(snip(a.text))}</small></span><span class="no">›</span></button>`);
-  const total = posters.length + guides.length + steps.length + news.length + sea.length + tools.length + laws.length + pols.length + arts.length;
+  const total = posters.length + guides.length + steps.length + news.length + sea.length + tools.length + laws.length + pols.length + arts.length + (wantsTranslate ? 1 : 0);
   const rc = relatedCats(q);
   let html = `<div class="pagehead" style="--k:#475569"><span class="kind" style="background:#475569">搜尋</span><b>「${esc(q)}」</b><span class="n">共 ${total} 筆</span></div>`;
   if (!total) return html + '<div class="empty">找不到相關內容，換個關鍵字試試<br><small>可以搜尋文宣主題、行業（製造業、看護）、新聞、專線號碼</small></div>';
+  if (wantsTranslate) html += panel('tool', '文件翻譯', `<div class="list"><button class="li btnli" data-tab="home"><span class="ic">🌐</span><span class="tx"><b>文件翻譯（移件翻）</b><small>上傳 Word、Excel、PowerPoint、PDF，翻成越南文、印尼文、泰文、英文等，排版照原檔</small></span><span class="no">›</span></button></div>`);
   if (guides.length || steps.length) html += panel('hire', `聘僱指南<span class="n">${guides.length + steps.length}</span>`,
     `<div class="indlist">${guides.map(x => `<button class="indcard" data-guide="${x.id}"><b>${x.icon}</b><span><strong>${esc(x.name)}</strong><small>${esc(x.short)}</small></span><i>›</i></button>`).join('')}</div>`
     + (steps.length ? `<ol class="steps">${steps.map(s => `<li><b>${hl(s.t)}</b><span>${hl(s.d)}</span></li>`).join('')}</ol>` : ''));
@@ -1151,7 +1191,7 @@ function renderFilters(){
 const VIEWS = { home: () => '', posters: postersView, hire: hireView, news: newsView, tools: toolsView, search: searchView };
 function render(){
   const out = document.getElementById('out');
-  if (!GROUPS.length && state.tab === 'posters') { out.innerHTML = '<div class="empty">載入中…</div>'; return; }
+  if (!GROUPS.length && state.tab === 'posters') { out.innerHTML = '<div class="empty">文宣資料載入中…</div>'; out.hidden = false; showTranslator(false); return; }
   PANEL_TAG = state.tab === 'search';
   out.innerHTML = (VIEWS[state.tab] || VIEWS.home)();
   out.hidden = state.tab === 'home';
@@ -1201,6 +1241,7 @@ function enhanceRows(){
 }
 window.addEventListener('resize', () => document.querySelectorAll('#out .row').forEach(r => r._upd?.()));
 function update(mode){
+  if (needsCatalog() && !catalogP) loadCatalog();
   renderFilters(); render();
   if (mode === 'none') return;
   const p = new URLSearchParams();
@@ -1249,6 +1290,7 @@ document.addEventListener('click', e => {
   if ((x = el('.chip[data-k]'))) { state[x.dataset.k] = state[x.dataset.k] === x.dataset.v ? '' : x.dataset.v; state.limit = PAGE; update(); return; }
   if (el('[data-more]')) { state.limit += PAGE; render(); return; }
   if (el('[data-reset]')) { for (const k of FILTER_KEYS) state[k] = ''; update(); return; }
+  if (el('[data-notice-seen]')) { markNoticesSeen(); render(); toast('之後有新公告才會再提醒'); return; }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 // 應備文件：勾選、複製、LINE 傳送、清除
@@ -1295,30 +1337,48 @@ window.addEventListener('popstate', () => { closeSheet(); const open = readHash(
 function renderReport(rep){
   if (!rep?.sources) return;
   document.getElementById('report').innerHTML = `<p>最近一次：${new Date(rep.finishedAt).toLocaleString('zh-TW')}</p>` +
-    rep.sources.map(s => `<div class="src"><span class="${s.ok && !s.errors.length ? 'ok' : s.ok ? '' : 'bad'}">${s.ok ? (s.errors.length ? '⚠' : '✔') : '✘'}</span>
+    rep.sources.map(s => `<div class="src"><span class="${s.ok && !s.warn && !s.errors.length ? 'ok' : s.ok ? '' : 'bad'}">${s.ok ? (s.warn || s.errors.length ? '⚠' : '✔') : '✘'}</span>
       <span><b>${esc(s.agency)}</b> ${esc(s.name)}：新增 ${s.newCount} 筆${s.errors.length ? `<br><small>${s.errors.slice(0,3).map(esc).join('<br>')}</small>` : ''}</span></div>`).join('');
 }
 
+// 資料檔不加時間參數，讓瀏覽器可以快取：cache 'no-cache' 每次都會向 GitHub Pages 確認有沒有新版，
+// 沒變就回 304（不重新下載），資料一更新就拿到新的。
+const getJson = u => fetch(DATA + u, { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+// 文宣目錄約 0.9MB：只在用得到（文宣、搜尋、分享連結）時載入；開在翻譯頁時，等瀏覽器空閒才在背景載
+let catalogP = null;
+function loadCatalog(){
+  return catalogP ||= getJson('catalog.json').catch(() => null).then(cat => {
+    DATA_ = cat || DATA_; DATA_.items ||= []; DATA_.categories ||= [];
+    GROUPS = buildGroups(DATA_.items);
+    document.getElementById('updated').innerHTML = DATA_.updatedAt ? `<span>${GROUPS.length} 則文宣・</span><span>${new Date(DATA_.updatedAt).toLocaleDateString('zh-TW')} 更新</span>` : '';
+    if (state.tab !== 'home') update('none');
+  });
+}
+const needsCatalog = () => state.tab === 'posters' || state.tab === 'search';
 (async () => {
   const open = readHash();
   renderFilters(); render();
-  const j = u => fetch(DATA + u + '?' + Date.now()).then(r => r.json());
-  const res = await Promise.allSettled(['catalog.json', 'info.json', 'news.json', 'watch.json', 'guides.json', 'laws.json', 'policy.json', 'sea-news.json'].map(j));
+  if (needsCatalog() || open) loadCatalog();
+  else {
+    const later = () => (window.requestIdleCallback || (f => setTimeout(f, 1500)))(() => loadCatalog(), { timeout: 8000 });
+    if (document.readyState === 'complete') setTimeout(later, 3000); else addEventListener('load', () => setTimeout(later, 3000), { once: true });
+  }
+  const res = await Promise.allSettled(['info.json', 'news.json', 'watch.json', 'guides.json', 'laws.json', 'policy.json', 'sea-news.json'].map(getJson));
   const val = i => res[i].status === 'fulfilled' ? res[i].value : null;
-  DATA_ = val(0) || DATA_; DATA_.items ||= []; DATA_.categories ||= [];
-  INFO = val(1); NEWS = val(2); WATCH = val(3); GUIDES = val(4); LAWS = val(5); POLICY = val(6); SEA = val(7);
-  GROUPS = buildGroups(DATA_.items);
-  document.getElementById('updated').innerHTML = DATA_.updatedAt ? `<span>${GROUPS.length} 則文宣・</span><span>${new Date(DATA_.updatedAt).toLocaleDateString('zh-TW')} 更新</span>` : '';
-  document.getElementById('toolsdot').hidden = !newNotices().length;
-  update('none');
-  if (open) openSheet(GROUPS.find(g => g.gid === open));
-  j('report.json').then(renderReport).catch(() => {});
+  INFO = val(0); NEWS = val(1); WATCH = val(2); GUIDES = val(3); LAWS = val(4); POLICY = val(5); SEA = val(6);
+  document.getElementById('toolsdot').hidden = !unseenNotices().length;
+  if (state.tab !== 'home') update('none');
+  if (open) { await loadCatalog(); openSheet(GROUPS.find(g => g.gid === open)); }
+  getJson('report.json').then(renderReport).catch(() => {});
 })();
 
 // ---------- 瀏覽人數（functions/api/visit.ts，記在 Cloudflare D1）----------
-// 每次開啟記一次；同一天同一人只算 1 人。後端沒接資料庫時不顯示。
+// 每次開啟記一次；同一天同一人只算 1 人。
+// 數字不公開顯示（人數少的時候會讓第一次來的顧客擔心），網址加上 #stats 才會出現在右上角，給自己看。
+// 想改回公開顯示：把下面的 SHOW_VISITS 改成 true。數字也可以在 D1 Console 查（見 ARCHITECTURE.md）。
+const SHOW_VISITS = false;
 fetch('/api/visit', { method: 'POST' }).then(r => r.json()).then(v => {
-  if (!v?.enabled) return;
+  if (!v?.enabled || !(SHOW_VISITS || /(^|[#&])stats\b/.test(location.hash))) return;
   const n = x => Number(x || 0).toLocaleString('zh-TW');
   const el = document.getElementById('visits');
   el.innerHTML = `<span>👀 今日 <b>${n(v.today)}</b> 人・</span><span>累計 <b>${n(v.total)}</b> 人次</span>`;

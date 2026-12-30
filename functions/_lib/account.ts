@@ -12,15 +12,20 @@ export interface Me {
 }
 
 // 讀出這個人的身分、停用狀態與額度。第一次使用時，從 Firestore 的舊額度與翻譯紀錄筆數建立帳戶。
+// 已經有額度帳戶（D1）時，Firestore 只讀使用者資料一筆（角色、停用標記），不再數翻譯紀錄，
+// 每次翻譯少一次 Firestore 讀取；第一次建立帳戶時才需要舊的額度與筆數。
 export async function loadMe(env: Env, user: User, idToken: string): Promise<Me> {
-  const profile = await getProfile(user.uid, idToken, env.FIREBASE_PROJECT_ID);
-  const admin = isAdmin(env, user, profile?.isAdmin ?? false);
   let credit: Credit | null = null;
   let creditError = false;
   if (env.DB) {
+    try { credit = await getCredit(env.DB, user.uid); }
+    catch (e) { console.error('讀取額度失敗：', e); creditError = true; }
+  }
+  const profile = await getProfile(user.uid, idToken, env.FIREBASE_PROJECT_ID, !env.DB || (!credit && !creditError));
+  const admin = isAdmin(env, user, profile?.isAdmin ?? false);
+  if (env.DB && !credit && !creditError) {
     try {
-      credit = await getCredit(env.DB, user.uid)
-        ?? await createCredit(env.DB, user.uid, user.email ?? null, { quota: profile?.quota ?? freeQuota(env), used: profile?.used ?? 0 }, Date.now(), freeQuota(env));
+      credit = await createCredit(env.DB, user.uid, user.email ?? null, { quota: profile?.quota ?? freeQuota(env), used: profile?.used ?? 0 }, Date.now(), freeQuota(env));
     } catch (e) {
       console.error('讀取額度失敗：', e);
       creditError = true;

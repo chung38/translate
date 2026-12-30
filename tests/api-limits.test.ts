@@ -38,10 +38,10 @@ describe('takeDailySlot', () => {
     expect((await takeDailySlot({ DB: db as any }, 'u'))?.limit).toBe(2000);
   });
 
-  it('資料庫出錯時放行', async () => {
+  it('資料庫出錯時擋下（回 error，翻譯 API 會請瀏覽器稍後重試）', async () => {
     const broken = { prepare() { throw new Error('D1 掛了'); } };
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    expect(await takeDailySlot({ DB: broken as any }, 'u')).toBeNull();
+    expect(await takeDailySlot({ DB: broken as any }, 'u')).toEqual({ ok: false, limit: 2000, error: true });
   });
 
   it('清掉 90 天前的紀錄', async () => {
@@ -90,6 +90,13 @@ describe('getProfile（Firestore 舊資料）', () => {
     expect(await getAccount('acc4', 't', 'p')).toEqual({ isAdmin: false, pendingDeletion: false, quota: null, used: 1 });
     await getAccount('acc4', 't', 'p');
     expect(f).toHaveBeenCalledTimes(2); // 第二次用快取，沒再打 Firestore
+  });
+
+  it('不用數翻譯紀錄時只讀一筆使用者資料（少一次 Firestore 讀取）', async () => {
+    const f = stub({ fields: { role: { stringValue: 'user' }, isPendingDeletion: { booleanValue: true } } }, 9);
+    expect(await getAccount('acc5', 't', 'p', false)).toEqual({ isAdmin: false, pendingDeletion: true, quota: null, used: null });
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(String(f.mock.calls[0][0])).not.toContain('runAggregationQuery');
   });
 });
 

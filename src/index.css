@@ -296,6 +296,8 @@ button.neo-pill:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 v
 .tgo .btn--quiet { height: 42px; font-size: 0.875rem; font-weight: 700; box-shadow: none; background: #fff; color: var(--alert); border-color: var(--alert); }
 
 /* 電腦版：三張卡片並排，填滿畫面高度，不用捲 */
+/* 免費試用的說明（還沒登入、或免費試用中才顯示）：手機也要看得到 */
+.tfree { font-size: 0.8rem; font-weight: 700; color: var(--t-ink); text-align: center; margin-top: 0.5rem; }
 .tlegal { font-size: 0.72rem; line-height: 1.5; color: var(--t-muted); text-align: center; margin-top: 0.5rem; }
 .tlegal a { color: inherit; text-decoration: underline; margin: 0 0.15em; }
 .tdl { display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 0.8rem; }
@@ -354,7 +356,7 @@ button.neo-pill:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 v
 @media (prefers-reduced-motion: reduce) { .drop__icon, .tlang, .neo-pill, .tgo .btn, .tdl__item { transition: none; } }
 
 /* 翻譯中：份數、語言數上面已經寫在進度裡，同意條款的說明也用不到了，收起來讓進度和按鈕放得下 */
-.tcard--busy .tsum, .tcard--busy .tlegal { display: none; }
+.tcard--busy .tsum, .tcard--busy .tlegal, .tcard--busy .tfree { display: none; }
 
 /* 翻譯進度（第三步卡片裡）：進度一行、檔名一行（太長就截斷），百分比固定在右邊 */
 .tprog { margin: 0.2rem 0 0.9rem; padding-top: 0.8rem; border-top: 2px dotted var(--t-line); overflow: hidden; }

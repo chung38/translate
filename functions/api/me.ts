@@ -3,7 +3,7 @@ import type { Env } from '../_lib/env';
 import { jsonFor, errorBody, corsHeaders } from '../_lib/http';
 import { authenticate } from '../_lib/auth';
 import { loadMe, summary } from '../_lib/account';
-import { getCredit, settleStaleJobs } from '../_lib/credits';
+import { freeFileChars, freeQuota, getCredit, settleStaleJobs, tierOf } from '../_lib/credits';
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const json = jsonFor(env, request);
@@ -18,7 +18,12 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       console.error('自動退回額度失敗：', e);
     }
   }
-  return json(summary(me));
+  // 免費試用的份數與每份字數，翻譯頁按鈕下方的說明要用
+  return json({
+    ...summary(me),
+    tier: tierOf(me.credit, me.admin, freeQuota(env)),
+    freeTrial: { files: freeQuota(env), charsPerFile: freeFileChars(env) },
+  });
 };
 
 export const onRequestOptions: PagesFunction<Env> = async ({ request, env }) =>

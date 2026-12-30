@@ -47,6 +47,14 @@
     main img{max-width:100%;max-height:100vh;width:auto;margin:0 auto;page-break-inside:avoid}
   }
   .msg{padding:60px 20px;text-align:center;color:var(--muted)}
+  /* 載入中：先顯示縮圖（模糊）＋轉圈，原圖下載好再換上 */
+  .loading{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--muted);font-size:14px;pointer-events:none}
+  .spin{width:34px;height:34px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:sp .9s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .pre{filter:blur(2px);opacity:.75}
+  .loading.over{position:absolute;top:18px;bottom:auto;inset-inline:0;background:none}
+  .loading.over span{background:rgba(255,253,248,.92);padding:4px 12px;border-radius:999px}
+  @media (prefers-reduced-motion:reduce){.spin{animation:none}}
 </style>
 </head>
 <body>
@@ -55,7 +63,7 @@
   <div class="t"><h1 id="title">載入中…</h1><div class="m" id="meta"></div></div>
 </header>
 <div class="tip" id="tip" hidden></div>
-<main id="main"></main>
+<main id="main"><div class="loading" id="loading"><div class="spin"></div><span>載入中…</span></div></main>
 <footer id="foot" hidden>
   <button id="print" type="button">🖨️ 列印</button>
   <button id="share" class="line" type="button">LINE 分享</button>
@@ -66,6 +74,13 @@
 // 政府網站多半把檔案設成「強制下載」（Content-Disposition: attachment），
 // 手機 App 內建瀏覽器直接開會變空白。所以在這裡用 <img> 顯示圖片、用 Google 文件檢視器顯示 PDF。
 const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// 勞動部文宣標題的「LINE@移點通-」「-多國語言版」不顯示（跟首頁卡片一樣）
+function showTitle(t){
+  const core = String(t || '').trim().replace(/^LINE@?移點通\s*[-－—:：]?\s*/i, '').replace(/\s*[-－—]\s*多國語(言)?版(?=\s*(－|$))/, '');
+  const m = core.match(/^【([^】]{2,})】(.*)$/);
+  return (m ? m[1] + m[2] : core) || String(t || '');
+}
+const loader = (text, over) => `<div class="loading${over ? ' over' : ''}">${over ? '' : '<div class="spin"></div>'}<span>${esc(text)}</span></div>`;
 (async () => {
   const DATA = 'https://chung38.github.io/migrant-poster-hub/';
   const id = new URLSearchParams(location.search).get('id');
@@ -75,14 +90,15 @@ const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;'
   }
   let it;
   try {
-    const data = await (await fetch(DATA + 'catalog.json?' + Date.now())).json();
+    // 不加時間參數，讓瀏覽器可以快取；no-cache 會先問 GitHub Pages 有沒有新版，沒變就不重新下載
+    const data = await (await fetch(DATA + 'catalog.json', { cache: 'no-cache' })).json();
     it = data.items.find(x => x.id === id);
   } catch {}
   if (!it) { document.getElementById('title').textContent = '找不到這份文宣'; main.innerHTML = '<div class="msg">可能已被移除，請回列表重新搜尋。</div>'; return; }
 
   const label = it.version || '';
   document.title = `${it.title}｜移次搞定`;
-  document.getElementById('title').textContent = it.groupTitle ? `${it.groupTitle}${label ? '－' + label : ''}` : it.title;
+  document.getElementById('title').textContent = it.groupTitle ? `${showTitle(it.groupTitle)}${label ? '－' + label : ''}` : showTitle(it.title);
   document.getElementById('meta').textContent = [it.agency, it.date || (it.addedAt||'').slice(0,10), (it.ext||'').toUpperCase()].filter(Boolean).join(' · ');
   document.getElementById('dl').href = it.fileUrl;
   document.getElementById('src').href = it.sourcePage;
@@ -106,12 +122,20 @@ const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;'
     img.onerror = () => {
       main.innerHTML = `${it.thumb ? `<img src="${esc(DATA + it.thumb)}" alt="">` : ''}<div class="msg">原檔暫時無法顯示（政府網站可能下架或改網址）。<br>可按「原網頁」到公告頁查看。</div>`;
     };
+    // 政府網站的原圖常要好幾秒：先放縮圖並標示「原圖載入中」，載好再換上，不會一片空白
+    if (it.thumb) {
+      main.innerHTML = `<img class="pre" src="${esc(DATA + it.thumb)}" alt="">` + loader('原圖載入中…', true);
+    } else {
+      main.innerHTML = loader('原圖載入中…');
+    }
+    img.onload = () => { main.innerHTML = ''; main.appendChild(img); };
     img.src = it.fileUrl;
-    main.appendChild(img);
   } else if (it.ext === 'pdf') {
     tip.textContent = 'PDF 透過 Google 文件檢視器顯示；若空白請稍等或按「下載原檔」';
     tip.hidden = false;
-    main.innerHTML = `<iframe src="https://docs.google.com/viewer?embedded=true&url=${encodeURIComponent(it.fileUrl)}" title="PDF"></iframe>`;
+    main.innerHTML = loader('PDF 載入中…') + `<iframe src="https://docs.google.com/viewer?embedded=true&url=${encodeURIComponent(it.fileUrl)}" title="PDF" style="opacity:0"></iframe>`;
+    const fr = main.querySelector('iframe');
+    fr.onload = () => { fr.style.opacity = '1'; main.querySelector('.loading')?.remove(); };
   } else {
     main.innerHTML = `${it.thumb ? `<img src="${esc(DATA + it.thumb)}" alt="">` : ''}<div class="msg">這個檔案類型（${esc((it.ext||'').toUpperCase())}）無法在網頁上預覽，請按「下載原檔」。</div>`;
   }

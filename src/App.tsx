@@ -98,6 +98,16 @@ const AVAILABLE_LANGUAGES = [
 
 type TranslationStatus = 'idle' | 'processing' | 'translating' | 'generating' | 'completed' | 'error';
 
+// 免費試用的說明（STEP 3 按鈕下方）：登入後用 /api/me 回的數字；還沒登入時用預設值
+// （預設值跟 functions/_lib/credits.ts 的 DEFAULT_FREE_QUOTA、DEFAULT_FREE_FILE_CHARS 一樣，Cloudflare 改了設定要一起改這裡）
+const FREE_TRIAL_DEFAULT = { files: 2, charsPerFile: 50_000 };
+function freeTrialText(credit: Credit | null) {
+  const files = credit?.freeTrial?.files ?? FREE_TRIAL_DEFAULT.files;
+  const wan = Math.round((credit?.freeTrial?.charsPerFile ?? FREE_TRIAL_DEFAULT.charsPerFile) / 1000) / 10;
+  if (credit?.tier === 'free' && credit.remaining != null) return `免費試用：還剩 ${credit.remaining} 份，每份檔案約 ${wan} 萬字內`;
+  return `新帳號免費試用 ${files} 份，每份檔案約 ${wan} 萬字內`;
+}
+
 // 嵌在「移次搞定」首頁（iframe）裡時，外層已經有品牌標頭，這裡就不再重複顯示
 const EMBEDDED = (() => { try { return window.self !== window.top; } catch { return true; } })();
 
@@ -202,7 +212,17 @@ export default function App() {
   useEffect(() => {
     if (IS_TOUCH && outputs.length === 1) document.querySelector('.tdl')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [outputs.length]);
-  const [selectedLanguages, setSelectedLanguages] = useState<string[]>(['英文']);
+  // 語言：預設越南文（移工人數最多）；之後記住這台瀏覽器上次選的
+  const [selectedLanguages, setSelectedLanguages] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('yct-langs') || 'null');
+      if (Array.isArray(saved) && saved.length && saved.every(x => AVAILABLE_LANGUAGES.some(l => l.name === x))) return saved;
+    } catch { /* 讀不到就用預設 */ }
+    return ['越南文'];
+  });
+  useEffect(() => {
+    try { localStorage.setItem('yct-langs', JSON.stringify(selectedLanguages)); } catch { /* 無痕模式等存不了：不影響使用 */ }
+  }, [selectedLanguages]);
   const [outputMode, setOutputMode] = useState<'combined' | 'separate'>('combined');
   // PPTX 版面模式：append = 同一頁雙語對照；duplicate-slide = 另外插一頁純譯文
   const [pptxLayoutMode, setPptxLayoutMode] = useState<PptxLayoutMode>('append');
@@ -244,6 +264,8 @@ export default function App() {
   const [reloadCounter, setReloadCounter] = useState(0);
   // 綠色提示（例如「驗證信已寄出」），跟紅色錯誤分開，不會被當成錯誤
   const [notice, setNotice] = useState<string | null>(null);
+  // 放檔案時檢查出打不開、已經從清單拿掉的檔案（每份一行，下次放檔案時清掉，免得以為新放的檔案也有問題）
+  const [rejected, setRejected] = useState<string[]>([]);
   const [resendWait, setResendWait] = useState(0);
 
   useEffect(() => {
@@ -584,12 +606,16 @@ export default function App() {
     }
   }, []);
 
-  const MAX_FILE_SIZE = 250 * 1024 * 1024;
+  // 檔案在瀏覽器裡處理：手機記憶體少，太大的檔案容易讓分頁當掉，所以手機上限比較低
+  const MAX_FILE_SIZE = (IS_TOUCH ? 50 : 250) * 1024 * 1024;
+  const MAX_FILE_MB = IS_TOUCH ? 50 : 250;
   const MAX_FILE_COUNT = 10;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = Array.from(e.target.files || []) as File[];
     if (selectedFiles.length > 0) {
+      setRejected([]);   // 上一次被拿掉的檔案訊息不再顯示
+      setError(null);
       if (files.length + selectedFiles.length > MAX_FILE_COUNT) {
         setError(`一次最多只能處理 ${MAX_FILE_COUNT} 個檔案`);
         e.target.value = '';
@@ -619,6 +645,9 @@ export default function App() {
       if (newFiles.length > 0) {
         const existingNames = new Set(files.map(f => f.name));
         const uniqueNewFiles = newFiles.filter(f => !existingNames.has(f.name));
+        // 同名的檔案不重複加入：說一聲，免得以為已經放進去了
+        const dupNames = [...new Set(newFiles.filter(f => existingNames.has(f.name)).map(f => f.name))];
+        if (dupNames.length) setNotice(`${dupNames.map(n => `「${n}」`).join('、')}已經在清單裡，沒有重複加入。如果是另一份同名的檔案，請先移除清單裡的那份，或把檔案改名後再放。`);
         setFiles(prev => {
           const names = new Set(prev.map(f => f.name));
           return [...prev, ...uniqueNewFiles.filter(f => !names.has(f.name))];
@@ -627,7 +656,7 @@ export default function App() {
         if (hasLegacy) {
           setError('系統不支援舊版 .doc, .xls, .ppt 格式，請先使用 Office 另存為 .docx, .xlsx, .pptx 後再上傳。');
         } else if (hasOversized) {
-          setError('部分檔案超過 250MB 限制，已跳過');
+          setError(`部分檔案超過 ${MAX_FILE_MB}MB 限制，已跳過${IS_TOUCH ? '（手機上限 50MB，大檔案請用電腦翻譯）' : ''}`);
         } else if (hasInvalid) {
           setError('部分檔案格式不支援，已跳過');
         } else {
@@ -649,14 +678,14 @@ export default function App() {
             setFiles(prev => prev.filter(f => f !== file));
             setUploadStatus(prev => { const next = { ...prev }; delete next[file.name]; return next; });
             setUploadProgress(prev => { const next = { ...prev }; delete next[file.name]; return next; });
-            setError(prev => (prev ? `${prev}\n${r.message}` : r.message));
+            setRejected(prev => [...prev, r.message]);
           });
         });
 
       } else if (hasLegacy) {
         setError('系統不支援舊版 .doc, .xls, .ppt 格式，請先使用 Office 另存為 .docx, .xlsx, .pptx 後再上傳。');
       } else if (hasOversized) {
-        setError('檔案大小不能超過 250MB');
+        setError(`檔案大小不能超過 ${MAX_FILE_MB}MB${IS_TOUCH ? '（手機記憶體有限；大檔案請用電腦翻譯，上限 250MB）' : ''}`);
       } else if (hasInvalid) {
         setError('請上傳有效的 .docx, .xlsx, .pdf 或 .pptx 檔案');
       }
@@ -732,6 +761,7 @@ export default function App() {
     try {
       setStatus('processing');
       setError(null);
+      setRejected([]);
       clearQualityIssues();
       clearReviewFixes();
       setUpdateReports([]);
@@ -1053,6 +1083,28 @@ export default function App() {
                   <p className="mt-0.5 whitespace-pre-line">{error}</p>
                 </div>
                 <button onClick={() => setError(null)} className="opacity-60 hover:opacity-100 transition-opacity ml-2 shrink-0">
+                  <X className="w-4 h-4" />
+                </button>
+              </motion.div>
+            )}
+            </AnimatePresence>
+
+            {/* 打不開、已經從清單拿掉的檔案（跟上面的錯誤分開，說清楚是哪一份） */}
+            <AnimatePresence>
+            {rejected.length > 0 && (
+              <motion.div
+                key="rejected-top"
+                initial={{ opacity: 0, y: -8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                className="note note--alert mb-4"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <p className="font-medium">{rejected.length > 1 ? `這 ${rejected.length} 份檔案打不開，已從清單拿掉` : '這份檔案打不開，已從清單拿掉'}</p>
+                  <p className="mt-0.5 whitespace-pre-line">{rejected.join('\n')}</p>
+                </div>
+                <button onClick={() => setRejected([])} aria-label="關閉提示" className="opacity-60 hover:opacity-100 transition-opacity ml-2 shrink-0">
                   <X className="w-4 h-4" />
                 </button>
               </motion.div>
@@ -1462,6 +1514,9 @@ export default function App() {
                 )}
               </div>
               <p className="tcard__tip">{IS_TOUCH ? '翻好後點檔名儲存' : '翻好會自動下載'}</p>
+              {(!user || credit?.tier === 'free') && (
+                <p className="tfree">{freeTrialText(credit)}</p>
+              )}
               <p className="tlegal">
                 開始翻譯即表示同意<a href="/terms" target="_blank" rel="noopener">服務條款</a>與<a href="/privacy" target="_blank" rel="noopener">隱私權政策</a>。AI 翻譯僅供參考，安全與法律文件請人工確認。
               </p>

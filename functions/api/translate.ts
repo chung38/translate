@@ -101,7 +101,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   } else {
     const p = me.profile;
     const quota = p?.quota ?? freeQuota(env);
-    if (p && !me.admin && p.used >= quota) {
+    if (p && !me.admin && (p.used ?? 0) >= quota) {
       return json(errorBody(`額度已用完（${quota} 份檔案），請聯絡我們加購額度。`), 403);
     }
   }
@@ -109,6 +109,8 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   // ── 4. 每人每日次數上限（管理員不限）──────────────────────────────────
   if (!me.admin) {
     const slot = await takeDailySlot(env, user.uid);
+    // 資料庫出錯時擋下並請瀏覽器稍後重試（跟額度檢查一樣），不再「不限次數」放行
+    if (slot?.error) return json(errorBody('暫時無法確認今天的翻譯次數，正在重試…', 'CREDIT_UNAVAILABLE'), 503);
     if (slot && !slot.ok) {
       return json(errorBody(`今天的翻譯次數已達上限（每人每天 ${slot.limit} 次），明天 0 點會重新計算。`, 'DAILY_LIMIT'), 429);
     }
