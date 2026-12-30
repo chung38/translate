@@ -7,8 +7,12 @@ import { defaultFontOf, readDiagonals, repairExcelPackage, type CellBox } from '
 import {
   detectGridLines, fitText, groupFontSizes, isCenteredIn, layoutSegments, layoutTextItems, lineTokens, pageTextSize, scriptMetrics,
   sampleBlockColors, textItemBoxes, wrapText,
-  type GridLines, type LayoutBlock, type RawTextItem, type Segment,
+  type Box, type GridLines, type LayoutBlock, type RawTextItem, type Segment,
 } from './pdfLayout';
+import {
+  OCR_PASSES, cleanOcrGrid, freeTextBox, inkBounds, isUsableOcrText, ocrLineCandidates, pickOcrLines,
+  type OcrCandidate, type OcrLine, type OcrPass,
+} from './pdfOcr';
 
 type TranslationStatus = 'idle' | 'processing' | 'translating' | 'generating' | 'completed' | 'error';
 
@@ -2266,53 +2270,9 @@ export const PDF_LAYOUT = {
   minFontSize: 4.5,         // 譯文最小字級 (pt)，再小就印不清楚
   lineHeightRatio: 1.15,    // 譯文換行行高
   // ── OCR（沒有文字層的掃描檔／簡報圖）────────────────────
-  ocrRenderScale: 2.5,        // OCR 用的解析度倍率，越大越準也越慢
-  ocrMinConfidence: 55,     // 低於這個信心的行直接丟掉（多半是圖形雜訊）
+  // 跑哪幾種辨識、雜訊怎麼判斷，在 ./pdfOcr.ts（OCR_PASSES、OCR_RULES）
   ocrDarkPageLuma: 110,     // 頁面平均亮度低於此值 → 深色底，OCR 前先反相
-  ocrMinChars: 2,           // 太短的行不要（單一符號多半是雜訊）
-  ocrColumnGapRatio: 0.06,  // 同一行中字距超過頁寬的幾成就視為另一欄，切開來
 };
-
-// OCR 常常把線條、圖示辨識成「( / oN / A > / WY」這種碎片。
-// 只留下「看得懂的字元佔多數」而且信心夠高的行。
-const isUsableOcrText = (text: string, confidence: number): boolean => {
-  const clean = (text || '').trim();
-  if (clean.length < PDF_LAYOUT.ocrMinChars) return false;
-  if (confidence < PDF_LAYOUT.ocrMinConfidence) return false;
-
-  const meaningful = (clean.match(/[\u3400-\u9fff\u0e00-\u0e7fA-Za-z0-9]/g) || []).length;
-  const visible = clean.replace(/\s/g, '').length || 1;
-  if (meaningful / visible < 0.6) return false;
-
-  // 沒有中文／泰文時，至少要有一個 3 個字母以上的字或 3 位以上數字，
-  // 否則像「ZZ 7」「A >」「| ve」這種圖形碎片會被當成文字
-  if (!/[\u3400-\u9fff\u0e00-\u0e7f]/.test(clean) && !/[A-Za-z]{3,}/.test(clean) && !/\d{3,}/.test(clean)) {
-    return false;
-  }
-  return true;
-};
-
-// 把 OCR 的幾個字合併成一段，並算出這一段的外框
-const CJK_EDGE_RE = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
-
-const joinOcrWords = (words: any[]) =>
-  words.reduce((acc: string, word: any, index: number) => {
-    const text = word.text || '';
-    if (index === 0) return text;
-    // 中文字之間不要補空白，英數字之間才要
-    const needSpace = !CJK_EDGE_RE.test(acc.slice(-1)) && !CJK_EDGE_RE.test(text.charAt(0));
-    return acc + (needSpace ? ' ' : '') + text;
-  }, '');
-
-const mergeOcrWords = (words: any[]) => ({
-  text: joinOcrWords(words),
-  bbox: {
-    x0: Math.min(...words.map(w => w.bbox.x0)),
-    y0: Math.min(...words.map(w => w.bbox.y0)),
-    x1: Math.max(...words.map(w => w.bbox.x1)),
-    y1: Math.max(...words.map(w => w.bbox.y1)),
-  },
-});
 
 export const processPdf = async (
   file: File,
@@ -2364,6 +2324,17 @@ export const processPdf = async (
 
   const pages: PageData[] = [];
 
+  // OCR 引擎整份文件共用一個（每頁重新載入中文字庫很慢）
+  let ocrWorker: any = null;
+  const getOcrWorker = async () => {
+    if (!ocrWorker) {
+      const { createWorker } = await import('tesseract.js');
+      ocrWorker = await createWorker('chi_tra+eng');
+    }
+    return ocrWorker;
+  };
+
+  try {
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
     if (isCancelledRef.current) throw new Error('Cancelled');
     updateProgress(5 + (pageNum / totalPages) * 15, 'processing');
@@ -2402,8 +2373,8 @@ export const processPdf = async (
       blocks = layoutTextItems(items, PW, PH, grid);
     } else {
       console.log(`Page ${pageNum}: 文字稀少，改用 OCR`);
-      const RENDER_SCALE = PDF_LAYOUT.ocrRenderScale;
-      const { canvas, ctx } = await renderPage(page, RENDER_SCALE);
+      const ocrScale = Math.max(...OCR_PASSES.map(p => p.scale));
+      const { canvas, ctx } = await renderPage(page, ocrScale);
 
       // 深色底的投影片（白字黑底）直接丟給 OCR 幾乎都會變雜訊，先反相
       let ocrSource: HTMLCanvasElement = canvas;
@@ -2430,73 +2401,108 @@ export const processPdf = async (
         console.warn('亮度偵測失敗，直接送原圖給 OCR', lumaErr);
       }
 
-      const { createWorker } = await import('tesseract.js');
-      const worker = await createWorker('chi_tra+eng');
-      // PSM 3 = 自動分析版面。原本的 11（稀疏文字）在圖形投影片上會產生大量雜訊行
-      await (worker as any).setParameters({
-        tessedit_pageseg_mode: '3',
-        preserve_interword_spaces: '1',
-      });
-      const { data } = await worker.recognize(ocrSource, {}, { blocks: true, text: true });
-      await worker.terminate();
+      // 每一種辨識方式要用的圖：解析度不同的縮小圖、只留綠色通道的圖
+      const passImage = (pass: OcrPass): HTMLCanvasElement => {
+        if (pass.scale === ocrScale && pass.channel === 'rgb') return ocrSource;
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(ocrSource.width * pass.scale / ocrScale));
+        c.height = Math.max(1, Math.round(ocrSource.height * pass.scale / ocrScale));
+        const cctx = c.getContext('2d', { willReadFrequently: true })!;
+        (cctx as any).imageSmoothingQuality = 'high';
+        cctx.drawImage(ocrSource, 0, 0, c.width, c.height);
+        if (pass.channel === 'green') {
+          const img = cctx.getImageData(0, 0, c.width, c.height);
+          const d = img.data;
+          for (let i = 0; i < d.length; i += 4) { d[i] = d[i + 1]; d[i + 2] = d[i + 1]; }
+          cctx.putImageData(img, 0, 0);
+        }
+        return c;
+      };
+
+      // 同一頁用幾種方式辨識，每一行都當成候選，最後同一個位置只留最好的
+      const candidates: OcrCandidate[] = [];
+      let fallbackText = '';
+      const worker = await getOcrWorker();
+      for (const pass of OCR_PASSES) {
+        if (isCancelledRef.current) throw new Error('Cancelled');
+        const img = passImage(pass);
+        try {
+          // PSM 3 = 自動分析版面（文件）；11 = 稀疏文字（海報、圖卡上散落的字）
+          await (worker as any).setParameters({
+            tessedit_pageseg_mode: pass.psm,
+            preserve_interword_spaces: '1',
+          });
+          const { data } = await worker.recognize(img as any, {}, { blocks: true, text: true });
+          if (!fallbackText) fallbackText = data.text || '';
+          const toPt = (b: any) => ({ left: b.x0 / pass.scale, top: b.y0 / pass.scale, right: b.x1 / pass.scale, bottom: b.y1 / pass.scale });
+          for (const block of (data as any).blocks || []) {
+            for (const paragraph of block.paragraphs || []) {
+              for (const line of paragraph.lines || []) {
+                if (!line.bbox) continue;
+                const ocrLine: OcrLine = {
+                  text: line.text,
+                  confidence: line.confidence ?? 0,
+                  box: toPt(line.bbox),
+                  words: (line.words || [])
+                    .filter((w: any) => w.bbox && (w.text || '').trim())
+                    .map((w: any) => ({ text: w.text, confidence: w.confidence ?? 0, box: toPt(w.bbox) })),
+                };
+                candidates.push(...ocrLineCandidates(ocrLine, PW));
+              }
+            }
+          }
+        } catch (passErr) {
+          console.warn(`Page ${pageNum}: 有一種 OCR 方式失敗，略過`, pass, passErr);
+        } finally {
+          if (img !== ocrSource) { img.width = 0; img.height = 0; }
+        }
+      }
+      if (ocrSource !== canvas) { ocrSource.width = 0; ocrSource.height = 0; }
       canvas.width = 0;
       canvas.height = 0;
 
-      // OCR 的每一行 → 一段文字（有位置），再跟文字層一樣整理成翻譯區塊
-      const ocrSegments: Segment[] = [];
-      for (const block of (data as any).blocks || []) {
-        for (const paragraph of block.paragraphs || []) {
-          for (const line of paragraph.lines || []) {
-            // 投影片常常左右兩欄在同一個水平線上，OCR 會併成一行。
-            // 字距太大就切開，譯文才不會橫跨整頁。
-            const columnGap = PW * PDF_LAYOUT.ocrColumnGapRatio * RENDER_SCALE;
-            const words = (line.words || []).filter((w: any) => (w.text || '').trim());
-            const parts: { text: string; bbox: any }[] = [];
-            if (words.length > 0) {
-              let current: any[] = [words[0]];
-              for (let wi = 1; wi < words.length; wi++) {
-                if (words[wi].bbox.x0 - words[wi - 1].bbox.x1 > columnGap) {
-                  parts.push(mergeOcrWords(current));
-                  current = [words[wi]];
-                } else {
-                  current.push(words[wi]);
-                }
-              }
-              parts.push(mergeOcrWords(current));
-            } else if (line.bbox) {
-              parts.push({ text: line.text || '', bbox: line.bbox });
-            }
-            for (const part of parts) {
-              const text = (part.text || '').replace(/\s+/g, ' ').trim();
-              if (!isUsableOcrText(text, line.confidence ?? 0) || !part.bbox) continue;
-              const box = {
-                left: part.bbox.x0 / RENDER_SCALE,
-                top: part.bbox.y0 / RENDER_SCALE,
-                right: part.bbox.x1 / RENDER_SCALE,
-                bottom: part.bbox.y1 / RENDER_SCALE,
-              };
-              ocrSegments.push({
-                ...box,
-                text,
-                fontSize: Math.max(6, Math.min(48, (box.bottom - box.top) * 0.82)),
-                glyphs: [box],
-              });
-            }
-          }
-        }
+      // OCR 的框常常包進底線、圖示：用頁面圖片縮到真正有字的地方，字級才不會算得太大
+      let pixels: Uint8ClampedArray | null = null;
+      try {
+        pixels = pagePixels();
+      } catch {
+        pixels = null;
       }
+      const ocrSegments: Segment[] = pickOcrLines(candidates).map(c => {
+        const measured = inkBounds(pixels, pageCanvas.width, pageCanvas.height, IMG_SCALE, c.box);
+        const ink: Box = measured
+          ? { left: measured.left, top: measured.top, right: measured.right, bottom: measured.bottom }
+          : c.box;
+        const inkCover = measured?.cover ?? c.box;
+        const h = ink.bottom - ink.top;
+        // 中文字的字面大約是字級的 0.92；蓋原文時多蓋一點（反鋸齒、外框字）
+        const fontSize = Math.max(6, Math.min(60, h / 0.92));
+        const pad = Math.max(1, Math.min(3, fontSize * 0.08));
+        const cover = { left: inkCover.left - pad, top: inkCover.top - pad, right: inkCover.right + pad, bottom: inkCover.bottom + pad };
+        return { ...ink, text: c.text, fontSize, glyphs: [cover] };
+      });
 
       if (ocrSegments.length > 0) {
         let grid: GridLines | undefined;
         try {
-          grid = detectGridLines(pagePixels(), pageCanvas.width, pageCanvas.height, IMG_SCALE, ocrSegments);
+          grid = cleanOcrGrid(
+            detectGridLines(pixels || pagePixels(), pageCanvas.width, pageCanvas.height, IMG_SCALE, ocrSegments),
+            ocrSegments, PW);
         } catch {
           grid = undefined;
         }
-        blocks = layoutSegments(ocrSegments, PW, PH, grid);
+        blocks = layoutSegments(ocrSegments, PW, PH, grid, { looseParagraphs: true });
+        // 圖片頁：譯文只寫在跟底色一樣的空白處，不寫到插圖、底線、別的色塊上
+        if (pixels) {
+          for (const b of blocks) {
+            if (b.vertical) continue;
+            const { background } = sampleBlockColors(pixels, pageCanvas.width, pageCanvas.height, IMG_SCALE, b);
+            b.box = freeTextBox(pixels, pageCanvas.width, pageCanvas.height, IMG_SCALE, b, background);
+          }
+        }
       } else {
         // 沒有位置資訊：從上往下排
-        const lines = (data.text || '')
+        const lines = fallbackText
           .split('\n')
           .map((t: string) => t.replace(/\s+/g, ' ').trim())
           .filter((t: string) => isUsableOcrText(t, 100));
@@ -2516,6 +2522,9 @@ export const processPdf = async (
     (page as any).cleanup?.();
 
     pages.push({ pdfWidth: PW, pdfHeight: PH, blocks, image });
+  }
+  } finally {
+    if (ocrWorker) await ocrWorker.terminate().catch(() => {});
   }
 
   if (pages.every(p => p.blocks.length === 0)) {

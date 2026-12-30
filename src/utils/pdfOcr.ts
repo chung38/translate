@@ -1,0 +1,447 @@
+// ─────────────────────────────────────────────────────────────
+// 掃描檔／海報的 OCR 整理（沒有文字層的 PDF 頁面）
+//
+// 為什麼需要：彩色海報（大標題有外框、色塊底、插圖）只跑一次 Tesseract，
+// 常常整塊漏掉（例：藍底的第 3 點、提醒框裡的內文），或一行裡混進圖形雜訊，
+// 整行信心被拉低而被丟掉（例：大標題旁邊的大聲公圖示）。
+// 這裡做的事：
+//   1. 同一頁用幾種不同的方式辨識（不同解析度、不同版面模式、只看綠色通道讓紅字變黑），
+//      每種方式的結果都當成「候選行」
+//   2. 每一行把頭尾的雜訊字（信心低的符號、單一字母）切掉，再判斷能不能用
+//   3. 同一個位置有好幾個候選時，留信心高、字數多的那一個
+//   4. 用頁面圖片把每一行的框縮到「真的有字的地方」（Tesseract 的框常常把底線、圖示也包進去，
+//      字級就會算得太大，譯文超出範圍、壓到下一行）
+//   5. 譯文可以往右、往下延伸的範圍，只到「跟底色一樣的空白處」為止，不會寫到插圖、底線上
+//
+// 座標一律用「左上角為原點、往下為正」的 pt。這個檔案不碰 DOM，方便寫測試。
+// ─────────────────────────────────────────────────────────────
+
+import type { Box, GridLines, LayoutBlock } from './pdfLayout';
+
+/** 每一頁跑的辨識方式（順序不影響結果，都會一起比較） */
+export interface OcrPass {
+  /** 相對於 PDF pt 的解析度倍率 */
+  scale: number;
+  /** Tesseract 版面模式：3 = 自動分析版面（文件），11 = 稀疏文字（海報、圖卡） */
+  psm: '3' | '11';
+  /** 'green' = 只用綠色通道（紅字、橘字會變成深色，比較好認） */
+  channel: 'rgb' | 'green';
+}
+
+export const OCR_PASSES: OcrPass[] = [
+  { scale: 2.5, psm: '3', channel: 'rgb' },
+  { scale: 2.5, psm: '11', channel: 'rgb' },
+  { scale: 1.5, psm: '3', channel: 'rgb' },
+  { scale: 1.5, psm: '3', channel: 'green' },
+];
+
+export const OCR_RULES = {
+  /** 低於這個信心的行不要（多半是圖形雜訊） */
+  minConfidence: 55,
+  /** 頭尾的字信心低於這個就當雜訊切掉 */
+  edgeWordConfidence: 60,
+  /** 太短的行不要（單一符號多半是雜訊） */
+  minChars: 2,
+  /** 同一行中字距超過頁寬的幾成就視為另一欄，切開來 */
+  columnGapRatio: 0.06,
+  /** 兩個候選重疊超過小的那個的幾成，就算同一行，只留一個 */
+  overlapRatio: 0.3,
+  /** 跟底色差多少算「有東西」（0～255，每個顏色通道） */
+  inkThreshold: 60,
+};
+
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const THAI_RE = /[\u0e00-\u0e7f]/;
+const MEANINGFUL_RE = /[\u3400-\u9fff\uf900-\ufaff\u0e00-\u0e7fA-Za-z0-9]/g;
+const PUNCT_RE = /^[!！?？,，.。:：;；、]+$/;
+
+const visible = (s: string) => s.replace(/\s/g, '');
+
+/**
+ * OCR 常常把線條、圖示辨識成「( / oN / A > / WY」或「一一一一一」這種碎片。
+ * 只留下「看得懂的字元佔多數」而且信心夠高的行。
+ */
+export function isUsableOcrText(text: string, confidence: number): boolean {
+  const clean = (text || '').trim();
+  const vis = visible(clean);
+  if (vis.length < OCR_RULES.minChars) return false;
+  if (confidence < OCR_RULES.minConfidence) return false;
+
+  const meaningful = (clean.match(MEANINGFUL_RE) || []).length;
+  if (meaningful / (vis.length || 1) < 0.6) return false;
+
+  // 沒有中文／泰文時，至少要有一個 3 個字母以上的字或 3 位以上數字，
+  // 否則像「ZZ 7」「A >」「| ve」這種圖形碎片會被當成文字
+  if (!CJK_RE.test(clean) && !THAI_RE.test(clean) && !/[A-Za-z]{3,}/.test(clean) && !/\d{3,}/.test(clean)) {
+    return false;
+  }
+
+  // 同一個字重複一大串（虛線框被認成「一一一一一」、窗戶被認成「圖還圖」）
+  if (vis.length >= 3) {
+    const freq = new Map<string, number>();
+    for (const ch of vis) freq.set(ch, (freq.get(ch) || 0) + 1);
+    const top = Math.max(...freq.values());
+    if (top >= 2 && top / vis.length >= 0.5) return false;
+  }
+  return true;
+}
+
+// 把 OCR 的幾個字合併成一段文字：中文字之間不要補空白，英數字之間才要
+const CJK_EDGE_RE = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
+export const joinOcrWords = (words: { text: string }[]) =>
+  words.reduce((acc: string, word, index: number) => {
+    const text = word.text || '';
+    if (index === 0) return text;
+    const needSpace = !CJK_EDGE_RE.test(acc.slice(-1)) && !CJK_EDGE_RE.test(text.charAt(0));
+    return acc + (needSpace ? ' ' : '') + text;
+  }, '');
+
+export interface OcrWord { text: string; confidence: number; box: Box }
+export interface OcrLine { words: OcrWord[]; confidence: number; box: Box; text?: string }
+export interface OcrCandidate { text: string; confidence: number; box: Box }
+
+const unionBox = (boxes: Box[]): Box => ({
+  left: Math.min(...boxes.map(b => b.left)),
+  top: Math.min(...boxes.map(b => b.top)),
+  right: Math.max(...boxes.map(b => b.right)),
+  bottom: Math.max(...boxes.map(b => b.bottom)),
+});
+
+/**
+ * 一行的框：左右用所有字的範圍；上下用每個字上緣、下緣的中位數（依字數加權）。
+ * Tesseract 常把底線、旁邊的圖示算進某一兩個字的框，直接取聯集整行就會高一大截。
+ */
+function lineBox(words: OcrWord[]): Box {
+  // 偶數個時取「比較緊」的那一個中位數（上緣取偏下、下緣取偏上）；真的少算了，後面量字框時會補回來
+  const weighted = (pick: (w: OcrWord) => number, upper: boolean) => {
+    const list: number[] = [];
+    for (const w of words) {
+      const n = Math.max(1, visible(w.text).length);
+      for (let k = 0; k < n; k++) list.push(pick(w));
+    }
+    list.sort((a, b) => a - b);
+    return list[upper ? Math.floor(list.length / 2) : Math.floor((list.length - 1) / 2)];
+  };
+  const top = weighted(w => w.box.top, true);
+  const bottom = weighted(w => w.box.bottom, false);
+  return {
+    left: Math.min(...words.map(w => w.box.left)),
+    right: Math.max(...words.map(w => w.box.right)),
+    top,
+    bottom: bottom > top ? bottom : Math.max(...words.map(w => w.box.bottom)),
+  };
+}
+
+/** 頭尾的雜訊字：信心低，或不是中文／泰文、也不是 2 個字母以上的英文或數字（標點例外） */
+const isEdgeJunk = (w: OcrWord) => {
+  const t = visible(w.text);
+  if (!t) return true;
+  if (w.confidence < OCR_RULES.edgeWordConfidence) return true;
+  if (PUNCT_RE.test(t)) return false;
+  if (CJK_RE.test(t) || THAI_RE.test(t)) return false;
+  return !/[A-Za-z]{2,}|\d{2,}/.test(t);
+};
+
+/**
+ * 一行 OCR 結果 → 可以用的候選（可能 0 個、也可能因為中間空太大切成好幾個）。
+ * 座標要先換算成 pt。
+ */
+export function ocrLineCandidates(line: OcrLine, pageW: number): OcrCandidate[] {
+  const words = (line.words || []).filter(w => visible(w.text || ''));
+  if (!words.length) {
+    const text = (line.text || '').replace(/\s+/g, ' ').trim();
+    return isUsableOcrText(text, line.confidence) ? [{ text, confidence: line.confidence, box: line.box }] : [];
+  }
+  // 投影片常常左右兩欄在同一個水平線上，OCR 會併成一行。字距太大就切開。
+  const columnGap = pageW * OCR_RULES.columnGapRatio;
+  const parts: OcrWord[][] = [[words[0]]];
+  for (let i = 1; i < words.length; i++) {
+    if (words[i].box.left - words[i - 1].box.right > columnGap) parts.push([words[i]]);
+    else parts[parts.length - 1].push(words[i]);
+  }
+  const out: OcrCandidate[] = [];
+  for (let part of parts) {
+    while (part.length && isEdgeJunk(part[0])) part = part.slice(1);
+    while (part.length && isEdgeJunk(part[part.length - 1])) part = part.slice(0, -1);
+    if (!part.length) continue;
+    // 「|」幾乎都是框線、欄線被認成字
+    const text = joinOcrWords(part).replace(/[|｜]/g, ' ').replace(/\s+/g, ' ').trim();
+    // 信心：依字數加權（長的字比一個標點重要）
+    let sum = 0, n = 0;
+    for (const w of part) {
+      const len = Math.max(1, visible(w.text).length);
+      sum += w.confidence * len;
+      n += len;
+    }
+    const confidence = n ? sum / n : 0;
+    if (!isUsableOcrText(text, confidence)) continue;
+    out.push({ text, confidence, box: lineBox(part) });
+  }
+  return out;
+}
+
+const area = (b: Box) => Math.max(0, b.right - b.left) * Math.max(0, b.bottom - b.top);
+const overlapArea = (a: Box, b: Box) =>
+  Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+  Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+
+/** 候選的分數：信心高、看得懂的字多的優先 */
+const scoreOf = (c: OcrCandidate) => {
+  const chars = (c.text.match(MEANINGFUL_RE) || []).length;
+  return c.confidence * Math.sqrt(Math.max(1, chars));
+};
+
+/**
+ * 好幾種辨識方式的候選合在一起：同一個位置只留分數最高的一個。
+ * 回傳時由上往下、由左往右排好。
+ */
+export function pickOcrLines(candidates: OcrCandidate[]): OcrCandidate[] {
+  const sorted = [...candidates].sort((a, b) => scoreOf(b) - scoreOf(a));
+  const kept: OcrCandidate[] = [];
+  const dropped: { c: OcrCandidate; by: OcrCandidate }[] = [];
+  for (const c of sorted) {
+    const by = kept.find(k => {
+      const ov = overlapArea(k.box, c.box);
+      return ov > 0 && ov / Math.max(1e-6, Math.min(area(k.box), area(c.box))) > OCR_RULES.overlapRatio;
+    });
+    if (by) dropped.push({ c, by });
+    else kept.push({ ...c, box: { ...c.box } });
+  }
+
+  // 同一行另一種辨識方式認出比較長的（例：一個認成「外籍朋友請」、另一個認成「外和朋友請注意」）：
+  // 至少多一個字寬、信心也還可以 → 用長的那個，免得後面幾個字沒翻、也沒蓋掉。
+  // 信心不夠就只把框放寬，原文至少會被蓋掉。
+  for (const { c, by } of dropped) {
+    const k = kept.find(x => x === by || (x.text === by.text && x.box.top === by.box.top));
+    if (!k) continue;
+    const h = Math.min(k.box.bottom - k.box.top, c.box.bottom - c.box.top);
+    const vOverlap = Math.min(k.box.bottom, c.box.bottom) - Math.max(k.box.top, c.box.top);
+    if (h <= 0 || vOverlap < h * 0.5) continue;
+    const extra = Math.max(0, k.box.left - c.box.left) + Math.max(0, c.box.right - k.box.right);
+    if (extra < h * 0.8) continue;
+    const kChars = (k.text.match(MEANINGFUL_RE) || []).length;
+    const cChars = (c.text.match(MEANINGFUL_RE) || []).length;
+    if (cChars > kChars && c.confidence >= OCR_RULES.minConfidence + 10) {
+      k.text = c.text;
+      k.confidence = c.confidence;
+    }
+    k.box.left = Math.min(k.box.left, c.box.left);
+    k.box.right = Math.max(k.box.right, c.box.right);
+  }
+  return kept.sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left);
+}
+
+// ── 用頁面圖片量出真正的字框 ────────────────────────────────
+
+type Pixels = Uint8ClampedArray | Uint8Array;
+
+/** 一個矩形外圍一圈的顏色，各通道取中位數 → 底色 */
+function borderColor(rgba: Pixels, W: number, x0: number, y0: number, x1: number, y1: number): number[] {
+  const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+  const push = (x: number, y: number) => {
+    const i = (y * W + x) * 4;
+    rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+  };
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 60));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 20));
+  for (let x = x0; x <= x1; x += stepX) { push(x, y0); push(x, y1); }
+  for (let y = y0; y <= y1; y += stepY) { push(x0, y); push(x1, y); }
+  const med = (a: number[]) => a.sort((p, q) => p - q)[Math.floor(a.length / 2)] ?? 255;
+  return [med(rs), med(gs), med(bs)];
+}
+
+const parseHex = (hex: string): number[] | null => {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
+  return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : null;
+};
+
+const differs = (rgba: Pixels, i: number, bg: number[]) =>
+  Math.max(Math.abs(rgba[i] - bg[0]), Math.abs(rgba[i + 1] - bg[1]), Math.abs(rgba[i + 2] - bg[2])) > OCR_RULES.inkThreshold;
+
+/**
+ * 在 OCR 給的框裡找出真正有字的範圍。
+ * 框裡常常混進底線、圖示：取「字最多的那一條水平帶」當作這一行；
+ * 框外緊接著的筆畫（OCR 少算的半個字、行尾標點）也算進來，最多延伸半個到一個字。
+ * 量不出來就回傳 null（沿用原本的框）。
+ */
+export function inkBounds(rgba: Pixels | null, W: number, H: number, scale: number, box: Box): (Box & { cover: Box }) | null {
+  if (!rgba) return null;
+  const x0 = Math.max(0, Math.floor(box.left * scale) - 2);
+  const y0 = Math.max(0, Math.floor(box.top * scale) - 2);
+  const x1 = Math.min(W - 1, Math.ceil(box.right * scale) + 2);
+  const y1 = Math.min(H - 1, Math.ceil(box.bottom * scale) + 2);
+  if (x1 - x0 < 3 || y1 - y0 < 3) return null;
+  const bg = borderColor(rgba, W, x0, y0, x1, y1);
+
+  const rows = new Array(y1 - y0 + 1).fill(0);
+  for (let y = y0; y <= y1; y++) {
+    let n = 0;
+    for (let x = x0; x <= x1; x++) if (differs(rgba, (y * W + x) * 4, bg)) n++;
+    rows[y - y0] = n;
+  }
+  const maxRow = Math.max(...rows);
+  if (maxRow < 2) return null;
+  const rowMin = Math.max(2, maxRow * 0.08);
+  const maxGap = Math.max(2, Math.round((y1 - y0) * 0.08));
+
+  // 連續有字的水平帶（中間小縫隙不算斷開），取總量最多的一條
+  let best: { a: number; b: number; sum: number } | null = null;
+  let cur: { a: number; b: number; sum: number } | null = null;
+  let gap = 0;
+  for (let k = 0; k < rows.length; k++) {
+    if (rows[k] >= rowMin) {
+      if (cur && gap <= maxGap) { cur.b = k; cur.sum += rows[k]; }
+      else { cur = { a: k, b: k, sum: rows[k] }; }
+      gap = 0;
+      if (!best || cur.sum > best.sum) best = cur;
+    } else if (cur) {
+      gap++;
+      if (gap > maxGap) cur = null;
+    }
+  }
+  if (!best || best.b - best.a < 2) return null;
+
+  const by0 = y0 + best.a, by1 = y0 + best.b;
+  const bandH = by1 - by0 + 1;
+  const colMin = Math.max(1, bandH * 0.04);
+  const colBusy = (x: number) => {
+    let n = 0;
+    for (let y = by0; y <= by1; y++) if (differs(rgba, (y * W + x) * 4, bg)) n++;
+    return n >= colMin;
+  };
+  let cx0 = -1, cx1 = -1;
+  for (let x = x0; x <= x1; x++) {
+    if (colBusy(x)) { if (cx0 < 0) cx0 = x; cx1 = x; }
+  }
+  if (cx0 < 0) return null;
+  // OCR 的框有時少算了頭尾半個字：緊接著的筆畫（中間沒有空一個字距）也算進來，最多半個字寬
+  // 往右可以多找一點：行尾的全形標點（「：」「，」）只畫在字框的一半，離前一個字比較遠
+  const grow = (from: number, dir: 1 | -1) => {
+    const reach = Math.round(bandH * (dir > 0 ? 0.9 : 0.5));
+    const growGap = Math.max(2, Math.round(bandH * (dir > 0 ? 0.45 : 0.2)));
+    let edge = from, gap = 0;
+    for (let x = from + dir; Math.abs(x - from) <= reach && x >= 0 && x < W; x += dir) {
+      if (colBusy(x)) { edge = x; gap = 0; }
+      else if (++gap > growGap) break;
+    }
+    return edge;
+  };
+  const gx0 = grow(cx0, -1);
+  const gx1 = grow(cx1, 1);
+  // 上下也一樣：OCR 的框（取中位數後）可能比大標題的字矮一點，緊接著的筆畫算進來
+  const rowBusy = (y: number) => {
+    let n = 0;
+    for (let x = gx0; x <= gx1; x++) if (differs(rgba, (y * W + x) * 4, bg)) n++;
+    return n >= Math.max(2, (gx1 - gx0 + 1) * 0.02);
+  };
+  const growY = (from: number, dir: 1 | -1) => {
+    const reach = Math.round(bandH * 0.15);
+    const gapMax = Math.max(1, Math.round(bandH * 0.05));
+    let edge = from, gap = 0;
+    for (let y = from + dir; Math.abs(y - from) <= reach && y >= 0 && y < H; y += dir) {
+      if (rowBusy(y)) { edge = y; gap = 0; }
+      else if (++gap > gapMax) break;
+    }
+    return edge;
+  };
+  const gy0 = growY(by0, -1);
+  const gy1 = growY(by1, 1);
+  const left = Math.min(gx0 / scale, Math.max(box.left, cx0 / scale));
+  const right = Math.max((gx1 + 1) / scale, Math.min(box.right, (cx1 + 1) / scale));
+  const out = {
+    left,
+    right,
+    top: Math.max(box.top, by0 / scale),
+    bottom: Math.min(box.bottom, (by1 + 1) / scale),
+    // 要蓋掉的範圍：上下多找一點點（大標題的筆畫常常比 OCR 的框高），字級還是照上面的範圍算
+    cover: { left, right, top: gy0 / scale, bottom: (gy1 + 1) / scale },
+  };
+  return out.right - out.left > 1 && out.bottom - out.top > 1 ? out : null;
+}
+
+/**
+ * 圖片頁（海報、掃描檔）上譯文能寫的範圍：從原文的位置往外，
+ * 只延伸到「跟這段的底色一樣」的空白處為止，不會寫到插圖、底線、別的色塊上。
+ * 版面分析算出的 box 是上限；原文的範圍一定保留。
+ */
+export function freeTextBox(
+  rgba: Pixels | null,
+  W: number,
+  H: number,
+  scale: number,
+  block: Pick<LayoutBlock, 'box' | 'source'>,
+  background: string,
+): Box {
+  const { box, source } = block;
+  const bg = parseHex(background);
+  if (!rgba || !bg) return box;
+  const px = (v: number) => Math.round(v * scale);
+  const busyFrac = 0.04;
+  const run = 2; // 連續幾條有東西才算碰到（掃描檔的雜點不算）
+
+  const colBusy = (x: number, ya: number, yb: number) => {
+    if (x < 0 || x >= W) return true;
+    let n = 0, t = 0;
+    for (let y = Math.max(0, ya); y <= Math.min(H - 1, yb); y++, t++) if (differs(rgba, (y * W + x) * 4, bg)) n++;
+    return t > 0 && n / t > busyFrac;
+  };
+  const rowBusy = (y: number, xa: number, xb: number) => {
+    if (y < 0 || y >= H) return true;
+    let n = 0, t = 0;
+    for (let x = Math.max(0, xa); x <= Math.min(W - 1, xb); x++, t++) if (differs(rgba, (y * W + x) * 4, bg)) n++;
+    return t > 0 && n / t > busyFrac;
+  };
+
+  const sy0 = px(source.top), sy1 = px(source.bottom);
+  // 往右
+  let right = box.right;
+  if (box.right > source.right) {
+    let hits = 0;
+    for (let x = px(source.right) + 1; x <= px(box.right); x++) {
+      hits = colBusy(x, sy0, sy1) ? hits + 1 : 0;
+      if (hits >= run) { right = Math.max(source.right, (x - run) / scale - 1); break; }
+    }
+  }
+  // 往左（置中、靠右對齊的標題會往左延伸）
+  let left = box.left;
+  if (box.left < source.left) {
+    let hits = 0;
+    for (let x = px(source.left) - 1; x >= px(box.left); x--) {
+      hits = colBusy(x, sy0, sy1) ? hits + 1 : 0;
+      if (hits >= run) { left = Math.min(source.left, (x + run) / scale + 1); break; }
+    }
+  }
+  // 往下
+  let bottom = box.bottom;
+  if (box.bottom > source.bottom) {
+    let hits = 0;
+    const xa = px(left), xb = px(right);
+    for (let y = sy1 + 1; y <= px(box.bottom); y++) {
+      hits = rowBusy(y, xa, xb) ? hits + 1 : 0;
+      if (hits >= run) { bottom = Math.max(source.bottom, (y - run) / scale - 1); break; }
+    }
+  }
+  return {
+    left: Math.min(left, source.left),
+    right: Math.max(right, source.right),
+    top: box.top,
+    bottom: Math.max(bottom, source.bottom),
+  };
+}
+
+/**
+ * 圖片頁找到的「表格線」只留可信的：
+ * 海報上的插圖、窗戶、雲朵常被當成一堆短線，甚至有一條直線從整行字中間穿過，
+ * 段落就被切斷、譯文範圍也被切得很窄。真正的表格線不會穿過一行字的中間，而且有一定長度。
+ */
+export function cleanOcrGrid(grid: GridLines | undefined, segments: Box[], pageW: number): GridLines | undefined {
+  if (!grid) return grid;
+  const minH = pageW * 0.1;
+  const minV = 18;
+  // 貼著字框邊緣的「線」多半是字本身的筆畫（「用」最右邊那一豎），也不算
+  const h = grid.h.filter(l => l.x1 - l.x0 >= minH && !segments.some(s =>
+    l.y > s.top - 1 && l.y < s.bottom + 1 && Math.min(l.x1, s.right) - Math.max(l.x0, s.left) > 2));
+  const v = grid.v.filter(l => l.y1 - l.y0 >= minV && !segments.some(s =>
+    l.x > s.left - 1 && l.x < s.right + 1 && Math.min(l.y1, s.bottom) - Math.max(l.y0, s.top) > 2));
+  return { h, v };
+}

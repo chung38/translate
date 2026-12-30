@@ -213,14 +213,18 @@ export const isCenteredIn = (source: Box, c: Cell) => {
 };
 
 /** 同一欄（左右格線一樣）而且上下之間沒有橫線隔開 */
-const sameColumnNoRule = (a: Cell, b: Cell, upper: Box, lower: Box, grid?: GridLines) => {
-  if (Math.abs(a.left - b.left) >= 1 || Math.abs(a.right - b.right) >= 1) return false;
+const hRuleBetween = (upper: Box, lower: Box, grid?: GridLines) => {
   const x0 = Math.max(upper.left, lower.left);
   const x1 = Math.min(upper.right, lower.right);
   const mid = x1 > x0 ? (x0 + x1) / 2 : (upper.left + lower.left) / 2;
-  return !grid?.h.some(h =>
+  return !!grid?.h.some(h =>
     h.y > upper.bottom - 1.5 && h.y < lower.top + 1.5 && h.x0 - 1 <= mid && h.x1 + 1 >= mid
   );
+};
+
+const sameColumnNoRule = (a: Cell, b: Cell, upper: Box, lower: Box, grid?: GridLines) => {
+  if (Math.abs(a.left - b.left) >= 1 || Math.abs(a.right - b.right) >= 1) return false;
+  return !hRuleBetween(upper, lower, grid);
 };
 
 /**
@@ -539,6 +543,11 @@ export function layoutSegments(
   pageW: number,
   pageH: number,
   grid?: GridLines,
+  /**
+   * looseParagraphs：海報、掃描檔（OCR）上，短句常常在句子中間就換行（「請向監理機關辦理／報廢」），
+   * 不像表格那樣要寫滿一行才算接續。左邊對齊、字一樣大、上一行沒有句號冒號結尾的就接成同一段。
+   */
+  opts: { looseParagraphs?: boolean } = {},
 ): LayoutBlock[] {
   const segs = joinBlankFragments(
     segments.map(s => ({ seg: s, cell: findCell(s, grid, pageW, pageH) }))
@@ -569,11 +578,18 @@ export function layoutSegments(
     for (const p of open) {
       const last = p.lines[p.lines.length - 1];
       const fs = Math.max(last.fontSize, seg.fontSize);
-      if (!sameColumnNoRule(p.cell, cell, last, seg, grid)) continue;
-      const vGap = seg.top - last.bottom;
-      if (vGap > fs * LAYOUT.paragraphGapEm || vGap < -fs * 0.4) continue;
-      if (Math.abs(last.fontSize - seg.fontSize) > fs * 0.25) continue;
       const first = p.lines[0];
+      const loose = !!opts.looseParagraphs &&
+        Math.abs(seg.left - first.left) < fs * 1.2 &&
+        Math.abs(last.fontSize - seg.fontSize) <= fs * 0.12 &&
+        !/[。.！!？?：:；;]$/.test(last.text.trim());
+      // 圖片頁的「格線」常是插圖的邊，左右邊界不一定準：只要上下之間沒有橫線隔開就好
+      if (!sameColumnNoRule(p.cell, cell, last, seg, grid) &&
+        !(loose && !hRuleBetween(last, seg, grid))) continue;
+      const vGap = seg.top - last.bottom;
+      // OCR 的框是量出來的實際字面（比字級矮），行距看起來比較大，接續時多容許一點
+      if (vGap > fs * (loose ? 1.05 : LAYOUT.paragraphGapEm) || vGap < -fs * 0.4) continue;
+      if (Math.abs(last.fontSize - seg.fontSize) > fs * 0.25) continue;
       if (seg.left < first.left - fs * 1.5 || seg.left > first.left + fs * 3) continue;
       if (startsNewItem(seg.text)) continue;
       // 上一行以句號結束、下一行很短：是另一個欄位標籤（例：「……代辦。」下面的「委託人簽章」）
@@ -582,7 +598,7 @@ export function layoutSegments(
       // 下一行只剩一個字（「□5.其」換行到「他」）也算接續
       const orphan = /^[\u3400-\u9fff]$/.test(visibleChars(seg.text)) &&
         Math.abs(seg.left - first.left) < fs * 1.5 && !/[。：:；;，,）)]$/.test(last.text.trim());
-      if (!orphan && last.right < rightLimit - fs * LAYOUT.fullLineEm) continue;
+      if (!orphan && !loose && last.right < rightLimit - fs * LAYOUT.fullLineEm) continue;
       target = p;
       break;
     }
