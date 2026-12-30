@@ -6,7 +6,17 @@ interface TranslationProgressProps {
   statusMessage: string;
   progress: number;
   files?: File[];
+  /** 保留給呼叫端相容；每一份的進度改在第一步的檔案列上顯示，這裡不再重複列出 */
   fileProgress?: Record<string, number>;
+}
+
+/**
+ * 「正在處理第 1 / 2 份文件: 很長的檔名.pdf（說明）」拆成兩行：
+ * 第一行是進度、第二行是檔名（太長就截斷，滑過去看完整檔名），不會擠成一團、壓到百分比。
+ */
+export function splitStatusMessage(message: string): { head: string; name: string } {
+  const m = /^(正在處理第\s*\d+\s*\/\s*\d+\s*份文件)\s*[:：]\s*(.+)$/.exec(message || '');
+  return m ? { head: m[1], name: m[2] } : { head: message || '', name: '' };
 }
 
 export const TranslationProgress: React.FC<TranslationProgressProps> = React.memo(({
@@ -14,77 +24,34 @@ export const TranslationProgress: React.FC<TranslationProgressProps> = React.mem
   statusMessage,
   progress,
   files = [],
-  fileProgress = {}
 }) => {
+  const running = status === 'processing' || status === 'translating' || status === 'generating';
+  const { head, name } = splitStatusMessage(statusMessage);
   return (
     <AnimatePresence>
       {(status !== 'idle' && status !== 'error') && (
-        <motion.div 
+        <motion.div
           initial={{ opacity: 0, height: 0 }}
           animate={{ opacity: 1, height: 'auto' }}
           exit={{ opacity: 0, height: 0 }}
-          className="mt-8 pt-8 border-t border-[var(--rule)]"
+          className="tprog"
         >
-          <div className="flex justify-between items-center mb-2">
-            <span className="text-sm font-medium text-slate-600">
-              {statusMessage}
-            </span>
-            {(status === 'processing' || status === 'translating' || status === 'generating') && (
-              <span className="text-xs font-mono text-[var(--signal)]">{progress}%</span>
-            )}
+          <div className="tprog__row">
+            <span className="tprog__head" title={statusMessage}>{head}</span>
+            {/* 好幾份文件時這是全部的進度；每一份的進度在第一步的檔案列上 */}
+            {running && <span className="tprog__pct">{files.length > 1 ? `全部 ${progress}%` : `${progress}%`}</span>}
           </div>
-          <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden mb-4">
-            <motion.div 
+          {name && <p className="tprog__name" title={name}>{name}</p>}
+          <div className="tprog__bar">
+            <motion.div
               initial={{ width: 0 }}
               animate={{ width: `${progress}%` }}
-              className="h-full bg-[var(--signal)] shadow-[0_0_10px_rgba(99,102,241,0.5)]"
+              className="tprog__fill"
             />
           </div>
 
-          {files.length > 1 && (
-            <div className="space-y-3 mt-4">
-              {files.map((file, index) => {
-                let currentProgress = 0;
-                if (fileProgress[file.name] !== undefined) {
-                  currentProgress = fileProgress[file.name];
-                } else {
-                  const hasSubsequentProgress = files.slice(index + 1).some(f => fileProgress[f.name] !== undefined);
-                  if (hasSubsequentProgress) {
-                    currentProgress = 100;
-                  } else if (status === 'completed') {
-                    currentProgress = 100;
-                  }
-                }
-
-                if (status === 'completed') {
-                  currentProgress = 100;
-                }
-
-                return (
-                  <div key={file.name} className="flex flex-col gap-1">
-                    <div className="flex justify-between items-center">
-                      <span className="text-xs text-[var(--muted)] truncate pr-4" title={file.name}>
-                        {file.name}
-                      </span>
-                      <span className="text-xs font-mono text-[var(--signal)] shrink-0">
-                        {currentProgress}%
-                      </span>
-                    </div>
-                    <div className="w-full h-1 bg-slate-200 rounded-full overflow-hidden">
-                      <motion.div 
-                        initial={{ width: 0 }}
-                        animate={{ width: `${currentProgress}%` }}
-                        className="h-full bg-indigo-400 shadow-[0_0_8px_rgba(99,102,241,0.5)]"
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
         </motion.div>
       )}
     </AnimatePresence>
   );
 });
-

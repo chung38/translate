@@ -1321,7 +1321,7 @@ export default function App() {
 
             </section>
 
-            <section className="tcard tcard--3">
+            <section className={`tcard tcard--3${status === 'processing' || status === 'translating' || status === 'generating' ? ' tcard--busy' : ''}`}>
               <span className="tcard__n">STEP 3</span>
               <h2 className="tcard__h">開始翻譯</h2>
               <div className="tsum">

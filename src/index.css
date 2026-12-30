@@ -217,7 +217,7 @@ button.neo-pill:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 v
 .tri__top .iconbtn { border: 2px solid var(--t-ink); border-radius: 50%; background: #fff; color: var(--t-ink); }
 
 .tri__cols { display: flex; flex-direction: column; gap: 1.6rem; padding: 1.1rem 6px 8px 0; min-height: 0; }
-.tcard { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--t-card);
+.tcard { position: relative; display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--t-card);
   border: 2px solid var(--t-ink); border-radius: 22px; box-shadow: 5px 5px 0 var(--t-ink); padding: 1.3rem 1.1rem 1.1rem; }
 .tcard__n { position: absolute; top: -0.95rem; left: 1.1rem; font-size: 0.8125rem; font-weight: 900; letter-spacing: 0.04em; color: #fff;
   padding: 0.15rem 0.85rem; border-radius: 999px; border: 2px solid var(--t-ink); }
@@ -316,11 +316,13 @@ button.neo-pill:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 v
 .tdl__item.is-saved .tdl__name { color: #4c6661; }
 .tdl__item.is-saved .tdl__act { background: #fff; color: var(--t-green); box-shadow: inset 0 0 0 2px var(--t-green); }
 @media (min-width: 1024px) {
-  .tri { flex: 1; max-height: 600px; }
+  /* 卡片高度跟著內容長：翻譯中多出進度列、取消按鈕時，第三步的卡片一起變高，不會有東西掉到框外 */
+  .tri { flex: 1 0 auto; }
+  .tri__cols { min-height: min(520px, calc(100vh - 7rem)); }
   .tri__title { font-size: 1.3rem; }
   .tri__cols { flex: 1; display: grid; grid-template-columns: 1.1fr 1.25fr 0.9fr; gap: 1.25rem; }
   .tcard { padding: 1.4rem 1.25rem 1.2rem; }
-  .tlist { flex: 1; overflow: auto; }
+  .tlist { flex: 1; overflow: auto; max-height: 15rem; }
   .tcard--2 { overflow: visible; }
   .tsum { flex: 1; min-height: 4.2rem; margin-bottom: 0.4rem; }
   .tcard--3 .tcard__opts { margin-top: 0; margin-bottom: 0.9rem; }
@@ -350,6 +352,20 @@ button.neo-pill:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 v
   .tcard--3 .tcard__opts { border-top: 0; margin: 0 0 0.8rem; padding: 0.8rem 0.9rem; background: var(--t-card); border: 2px solid var(--t-ink); border-radius: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { .drop__icon, .tlang, .neo-pill, .tgo .btn, .tdl__item { transition: none; } }
+
+/* 翻譯中：份數、語言數上面已經寫在進度裡，同意條款的說明也用不到了，收起來讓進度和按鈕放得下 */
+.tcard--busy .tsum, .tcard--busy .tlegal { display: none; }
+
+/* 翻譯進度（第三步卡片裡）：進度一行、檔名一行（太長就截斷），百分比固定在右邊 */
+.tprog { margin: 0.2rem 0 0.9rem; padding-top: 0.8rem; border-top: 2px dotted var(--t-line); overflow: hidden; }
+.tprog__row { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; }
+.tprog__head { flex: 1; min-width: 0; font-size: 0.84rem; font-weight: 700; color: var(--t-ink); line-height: 1.4;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.tprog__pct { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; font-weight: 700; color: var(--t-green); }
+.tprog__name { font-size: 0.78rem; color: var(--t-muted); margin-top: 0.15rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tprog__bar { height: 8px; margin-top: 0.5rem; border-radius: 999px; background: #e7e2d6; border: 1.5px solid var(--t-ink); overflow: hidden; }
+.tprog__fill { height: 100%; background: var(--t-green); border-radius: 999px; }
+
 
 /* 手機：標題和帳號列擠在同一行會重疊——帳號列只留頭像與登出、按鈕縮小，標題可縮可換行 */
 .tri__top > div:first-child { flex: 1 1 auto; min-width: 0; }
