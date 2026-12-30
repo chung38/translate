@@ -56,7 +56,7 @@ export function parseDocGuide(body: any, languages: readonly string[]): DocGuide
 export function docGuideSection(guide: Partial<DocGuide>, languages: readonly string[], n: number): string {
   const lines: string[] = [];
   const entries = (guide.glossary || [])
-    .map(e => ({ zh: e.zh, tr: Object.fromEntries(languages.filter(l => e.tr[l]).map(l => [l, e.tr[l]])) }))
+    .map(e => ({ zh: e.zh, tr: Object.fromEntries(languages.filter(l => e.tr[l]).map(l => [l, fixedTermFor(e.zh, l) ?? e.tr[l]])) }))
     .filter(e => Object.keys(e.tr).length);
   if (entries.length) {
     lines.push(`${n}. **本文件對照表（必須照用）：** 下列人名、專有名詞與用語在整份文件都要用同一個譯法。原文出現左邊的中文時，譯文一律照表寫右邊的譯名，不可改寫、不可另外音譯、也不可保留中文：
@@ -111,6 +111,50 @@ const NAME_RULE: Record<string, string> = {
 };
 const COLLEAGUE: Record<string, string> = { 越南文: 'nhân viên', 印尼文: 'karyawan', 泰文: 'พนักงาน', 英文: 'employee' };
 
+// 台灣行政用語：模型常照字面或照自己國家的制度翻，讀者會誤會要去哪裡、要辦什麼。
+// 只在這一批原文有出現時才放進指令（每一批都會送，字數就是費用）。
+// 越南文的譯法照台灣官方的越南文資料（新北市政府交通局「懶人包」越南文版：
+// 公路監理機關 = cơ quan đăng kiểm đường bộ、報廢 = báo hủy、過戶 = sang tên）。
+// 其他語言還沒有查到官方譯法，只寫意思，不硬給譯名。
+export interface TaiwanTerm { match: RegExp; zh: string; meaning: string; tr: Partial<Record<string, string>>; avoid?: Partial<Record<string, string>> }
+export const TAIWAN_TERMS: TaiwanTerm[] = [
+  {
+    match: /監理(機關|站|所|單位|處)/,
+    zh: '監理機關／監理站／監理所',
+    meaning: '台灣交通部公路局的監理單位，辦車籍、牌照、駕照、過戶、報廢；不是單純驗車的檢驗站',
+    tr: { 越南文: 'cơ quan đăng kiểm đường bộ' },
+  },
+  {
+    match: /報廢/,
+    zh: '報廢（車輛）',
+    meaning: '到監理單位辦理註銷車籍、繳回車牌（車子不再使用）；不是把車賣掉或變賣',
+    tr: { 越南文: 'báo hủy' },
+    avoid: { 越南文: 'thanh lý' },
+  },
+  {
+    match: /過戶/,
+    zh: '過戶（車輛）',
+    meaning: '把車主名義改成新車主',
+    tr: { 越南文: 'sang tên' },
+  },
+];
+
+/** 對照表裡剛好是這些用語本身的（例：「報廢」），用固定譯法，不用模型自己整理的 */
+export function fixedTermFor(zh: string, lang: string): string | undefined {
+  const t = TAIWAN_TERMS.find(x => new RegExp(`^(?:${x.match.source})$`).test(zh.trim()));
+  return t?.tr[lang];
+}
+
+/** 這幾段原文用到的台灣行政用語規則；沒有就回傳空陣列 */
+export function taiwanTermLines(texts: readonly string[], languages: readonly string[]): string[] {
+  const joined = texts.join('\n');
+  return TAIWAN_TERMS.filter(t => t.match.test(joined)).map(t => {
+    const tr = languages.filter(l => t.tr[l]).map(l => `${l}譯為「${t.tr[l]}」`);
+    const avoid = languages.filter(l => t.avoid?.[l]).map(l => `${l}不要用「${t.avoid![l]}」`);
+    return `「${t.zh}」是${t.meaning}${tr.length ? `：${tr.join('、')}` : ''}${avoid.length ? `（${avoid.join('、')}）` : ''}。`;
+  });
+}
+
 export function dateAndNameRules(languages: readonly string[]): string {
   const langs = languages.filter(l => DATE_RULE[l]);
   if (!langs.length) return '';
@@ -120,6 +164,12 @@ export function dateAndNameRules(languages: readonly string[]): string {
          - 除了民國年換算，日期裡的數字不可改變；原文日期本身有誤（例如 11/31）也照原數字寫，不要自行更正。
       16. **人名與專有名詞：** 人名、公司名、工廠名、地名要寫成讀者看得懂的目標語言文字，不可保留中文字，同一個名字整份文件只用一種寫法；公司、部門名稱的一般用語照意思翻，專有的部分音譯。${pick(NAME_RULE)}
          - 台灣公司文件裡的「同仁」指公司員工（${langs.map(l => `${l} ${COLLEAGUE[l]}`).join('、')}），不是「同事」。`;
+}
+
+function taiwanTermSection(texts: readonly string[], languages: readonly string[]): string {
+  const lines = taiwanTermLines(texts, languages);
+  if (!lines.length) return '';
+  return `\n      16-1. **台灣行政用語（照意思翻，不要照字面或照其他國家的制度翻）：**${lines.map(l => `\n         - ${l}`).join('')}`;
 }
 
 export function buildTranslatePrompt({ texts, languages: targetLangs, industry, glossary, address }: TranslateRequest): string {
@@ -165,7 +215,7 @@ export function buildTranslatePrompt({ texts, languages: targetLangs, industry, 
          - 不可加入原文沒有的內容或說明，也不可省略原文任何部分（括號內文字、條件、例外、步驟編號都要翻）。
          - 同一批內容中，同一個詞或術語要用同一種譯法。
          - 原文開頭的編號（如 Q1、1.、(一)）和譯文之間要留一個空格（例如 \`Q8 Anh/chị...\`，不要寫成 \`Q8Anh/chị\`）。
-${dateAndNameRules(targetLangs)}
+${dateAndNameRules(targetLangs)}${taiwanTermSection(texts, targetLangs)}
 ${docGuideSection({ glossary, address }, targetLangs, 17)}
       待翻譯內容陣列：
       ${JSON.stringify(texts)}`;
@@ -213,6 +263,10 @@ export const REVIEW_TYPES = ['漏譯', '譯錯', '數字', '語言', '用詞', '
 export function buildReviewPrompt({ items, language, industry, glossary, address }: ReviewRequest): string {
   const industryContext = industry ? `，熟悉「${industry}」行業的專業術語` : '';
   const list = items.map((it, i) => ({ i, src: it.source, tgt: it.translation }));
+  const termLines = taiwanTermLines(items.map(it => it.source), [language]);
+  const reviewTermLines = termLines.length
+    ? `\n   台灣行政用語譯錯也要改（照意思，不是照字面）：${termLines.map(l => `\n   - ${l}`).join('')}`
+    : '';
   return `你是嚴謹的翻譯校對員${industryContext}。下面每一筆是中文「原文」(src) 和它的「${language}譯文」(tgt)。
 請逐筆對照原文檢查譯文，只找出真正的錯誤並修正。要抓的錯誤：
 1. 漏譯：原文的內容（短詞、括號內文字、條件、否定詞、步驟）在譯文裡不見了。
@@ -220,7 +274,7 @@ export function buildReviewPrompt({ items, language, industry, glossary, address
 3. 數字：數字、金額、日期、時間、百分比、單位、型號、電話與原文不一致（例如 80°C 寫成 8°C、每 2 小時寫成每 3 小時）。
    日期要用${language}讀者不會看反的寫法：越南文、印尼文、泰文是「日/月/年」（台灣原文 11/3 是 11 月 3 日 → 3/11），英文用英文月份；民國年（如 115年）要換成西元年（2026），只寫 115 算錯。
 4. 語言：譯文不是${language}、夾雜其他語言，或殘留沒翻的中文（人名、公司名也要寫成${language}讀者看得懂的文字；譯名後面括號附原文中文不算錯）。
-5. 用詞：同一個人名、術語前後寫法不一致，或沒照下面的對照表；第二人稱稱呼沒照指定的寫法；「同仁」譯成「同事」（應該是員工）。
+5. 用詞：同一個人名、術語前後寫法不一致，或沒照下面的對照表；第二人稱稱呼沒照指定的寫法；「同仁」譯成「同事」（應該是員工）。${reviewTermLines}
 6. 拼字：拼錯的字、拼音文字的字母被空格拆散（例如 P e m o h o n），或編號和譯文黏在一起（例如 Q8Anh/chị 應為 Q8 Anh/chị）。
 ${docGuideSection({ glossary, address }, [language], 7).replace(/^\n      /, '').replace(/\n      /g, '\n')}
 不算錯、不要改：措辭風格、同義詞、語序等「可以更好」但意思正確的地方。沒有錯就不要列。
@@ -278,7 +332,7 @@ ${addressPart}
 - 印尼文、英文：台灣人名用台灣常見的護照拼法、姓在前（例：王小明 → Wang Hsiao-Ming）；印尼籍員工的中文譯名能看出原名就還原。
 - 泰文：用泰文字母音譯；泰籍員工的中文譯名能看出原名就還原。
 - 公司、工廠、部門：一般用語照意思翻，專有部分照上面的方式音譯。
-- 「同仁」在台灣公司文件指員工（越南文 nhân viên、印尼文 karyawan、泰文 พนักงาน、英文 employee），不是同事。
+- 「同仁」在台灣公司文件指員工（越南文 nhân viên、印尼文 karyawan、泰文 พนักงาน、英文 employee），不是同事。${taiwanTermLines(texts, languages).map(l => `\n- ${l}`).join('')}
 - 譯名只寫目標語言文字，不要附中文、不要加說明。zh 要跟原文的寫法一字不差。
 
 只回傳 JSON：{"terms":[{"zh":"原文","type":"人名|公司|地名|用語","tr":{${trShape}}}],"address":{"越南文":"稱呼"}}

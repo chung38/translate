@@ -59,6 +59,11 @@ export interface LayoutBlock {
   alignRight?: boolean;
   /** 原文是表格外置中的標題（例：「會議記錄表」）：譯文以原文中心為準左右展開、置中 */
   alignCenter?: boolean;
+  /**
+   * 圖片頁（掃描檔、海報）：蓋原文時只擦掉字的筆畫、背景圖案留著，
+   * 不要整塊塗一個顏色（大標題會變成一大條色塊，把橫幅蓋掉）
+   */
+  inpaint?: boolean;
 }
 
 export const LAYOUT = {

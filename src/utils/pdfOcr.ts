@@ -445,3 +445,160 @@ export function cleanOcrGrid(grid: GridLines | undefined, segments: Box[], pageW
     l.x > s.left - 1 && l.x < s.right + 1 && Math.min(l.y1, s.bottom) - Math.max(l.y0, s.top) > 2));
   return { h, v };
 }
+
+/**
+ * 把原文「擦掉」，背景圖案留著（海報的橫幅、漸層、色塊）。
+ * 原本是整塊塗一個顏色，大標題就變成一大條白底、藍底，把橫幅圖案蓋掉一截。
+ * 做法：每一直行用範圍上方、下方（避開別段原文）的顏色上下漸變當作「原本的背景」，
+ * 只把跟背景差很多的像素（字、字的外框、陰影）換成背景，其他像素不動。
+ * rgba 是整張畫布的像素（會直接改），rects 用畫布像素座標；同一頁的範圍要一起給，
+ * 取背景時才會避開旁邊另一段字（例：大標題下面緊接著副標題）。
+ */
+export function inpaintTexts(
+  rgba: Uint8ClampedArray,
+  W: number,
+  H: number,
+  rects: { left: number; top: number; right: number; bottom: number }[],
+): void {
+  const boxes = rects.map(r => ({
+    x0: Math.max(0, Math.floor(r.left)), x1: Math.min(W - 1, Math.ceil(r.right)),
+    y0: Math.max(0, Math.floor(r.top)), y1: Math.min(H - 1, Math.ceil(r.bottom)),
+  })).filter(b => b.x1 - b.x0 >= 2 && b.y1 - b.y0 >= 2);
+  // 由上往下一塊一塊擦：已經擦好的可以當參考，還沒擦的（上面還有字）不行
+  boxes.sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0);
+  const done = new Set<object>();
+  const covered = (x: number, y: number, except?: object) =>
+    boxes.some(b => b !== except && !done.has(b) && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+  const med = (a: number[]) => a.sort((p, q) => p - q)[Math.floor(a.length / 2)];
+  // 原圖先留一份：判斷哪些像素是字，要看原本的樣子
+  const src = rgba.slice();
+
+  for (const box of boxes) {
+    const { x0, x1, y0, y1 } = box;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1;
+    // 大標題外面常有一圈白邊、陰影：跳過緊貼著的幾列，再往外取一段的中位數
+    const gap = Math.max(2, Math.round(h * 0.12));
+    const edge = Math.max(3, Math.round(h * 0.15));
+    const reach = Math.max(8, h);
+    // 每一直行往上（往下）找沒有被別段字佔住的幾列，取中位數
+    const sampleSide = (x: number, from: number, dir: 1 | -1): number[] | null => {
+      const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+      for (let y = from + dir * gap, k = 0; k < reach && y >= 0 && y < H && rs.length < edge; y += dir, k++) {
+        if (covered(x, y, box)) continue;
+        const i = (y * W + x) * 4;
+        rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+      }
+      return rs.length ? [med(rs), med(gs), med(bs)] : null;
+    };
+    const topRaw: (number[] | null)[] = [], botRaw: (number[] | null)[] = [];
+    for (let x = x0; x <= x1; x++) {
+      topRaw.push(sampleSide(x, y0 - 1, -1));
+      botRaw.push(sampleSide(x, y1 + 1, 1));
+    }
+    const fallback = [...topRaw, ...botRaw].find(Boolean) || [255, 255, 255];
+    const fill = (arr: (number[] | null)[], other: (number[] | null)[]) =>
+      arr.map((c, k) => c || other[k] || fallback);
+    const topFilled = fill(topRaw, botRaw), botFilled = fill(botRaw, topRaw);
+    // 左右平滑一下，掃描檔的雜點才不會變成一條條直紋
+    const smooth = (arr: number[][]) => {
+      const r = Math.max(2, Math.round(h * 0.4));
+      return arr.map((_, k) => {
+        const acc = [0, 0, 0];
+        let n = 0;
+        for (let j = Math.max(0, k - r); j <= Math.min(arr.length - 1, k + r); j++) {
+          acc[0] += arr[j][0]; acc[1] += arr[j][1]; acc[2] += arr[j][2]; n++;
+        }
+        return acc.map(v => v / n);
+      });
+    };
+    const top = smooth(topFilled), bot = smooth(botFilled);
+    const bgAt = (k: number, y: number) => {
+      const t = h > 1 ? (y - y0) / (h - 1) : 0;
+      return [top[k][0] + (bot[k][0] - top[k][0]) * t, top[k][1] + (bot[k][1] - top[k][1]) * t, top[k][2] + (bot[k][2] - top[k][2]) * t];
+    };
+
+    // 跟背景差很多的就是字；往外多擴幾個像素，字的白色外框、陰影也一起擦掉
+    const mask = new Uint8Array(w * h);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * W + x) * 4;
+        const bg = bgAt(x - x0, y);
+        const d = Math.max(Math.abs(src[i] - bg[0]), Math.abs(src[i + 1] - bg[1]), Math.abs(src[i + 2] - bg[2]));
+        if (d > 45) mask[(y - y0) * w + (x - x0)] = 1;
+      }
+    }
+    const r = Math.max(1, Math.round(h * 0.08));
+    const tmp = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      let last = -Infinity;
+      for (let x = 0; x < w; x++) { if (mask[y * w + x]) last = x; if (x - last <= r) tmp[y * w + x] = 1; }
+      last = Infinity;
+      for (let x = w - 1; x >= 0; x--) { if (mask[y * w + x]) last = x; if (last - x <= r) tmp[y * w + x] = 1; }
+    }
+    const grown = new Uint8Array(w * h);
+    for (let x = 0; x < w; x++) {
+      let last = -Infinity;
+      for (let y = 0; y < h; y++) { if (tmp[y * w + x]) last = y; if (y - last <= r) grown[y * w + x] = 1; }
+      last = Infinity;
+      for (let y = h - 1; y >= 0; y--) { if (tmp[y * w + x]) last = y; if (last - y <= r) grown[y * w + x] = 1; }
+    }
+    // 擦掉的地方先用上下漸變填，再跟四周（包括左右兩側、沒擦掉的背景）反覆取平均，
+    // 邊緣才會跟旁邊的圖案自然接起來，不會留下一塊方方正正的色塊
+    // 外圍一圈若是別段字的範圍（還沒擦），不拿來當參考
+    const pw = w + 2, ph = h + 2;
+    const chans = [0, 1, 2].map(() => new Float32Array(pw * ph));
+    const ref = new Uint8Array(pw * ph);
+    for (let yy = 0; yy < ph; yy++) {
+      const y = Math.min(H - 1, Math.max(0, y0 - 1 + yy));
+      for (let xx = 0; xx < pw; xx++) {
+        const x = Math.min(W - 1, Math.max(0, x0 - 1 + xx));
+        const inside = xx >= 1 && xx <= w && yy >= 1 && yy <= h;
+        ref[yy * pw + xx] = inside || !covered(x, y, box) ? 1 : 0;
+        const masked = inside && grown[(yy - 1) * w + (xx - 1)];
+        const i = (y * W + x) * 4;
+        const v = masked ? bgAt(xx - 1, y) : [rgba[i], rgba[i + 1], rgba[i + 2]];
+        for (let c = 0; c < 3; c++) chans[c][yy * pw + xx] = v[c];
+      }
+    }
+    const iterations = Math.min(120, Math.max(20, Math.round(Math.min(w, h) * 0.8)));
+    for (let it = 0; it < iterations; it++) {
+      for (let yy = 1; yy <= h; yy++) {
+        for (let xx = 1; xx <= w; xx++) {
+          if (!grown[(yy - 1) * w + (xx - 1)]) continue;
+          const k = yy * pw + xx;
+          const n = ref[k - 1] + ref[k + 1] + ref[k - pw] + ref[k + pw];
+          if (!n) continue;
+          for (let c = 0; c < 3; c++) {
+            const a = chans[c];
+            a[k] = (a[k - 1] * ref[k - 1] + a[k + 1] * ref[k + 1] + a[k - pw] * ref[k - pw] + a[k + pw] * ref[k + pw]) / n;
+          }
+        }
+      }
+    }
+    for (let yy = 1; yy <= h; yy++) {
+      for (let xx = 1; xx <= w; xx++) {
+        if (!grown[(yy - 1) * w + (xx - 1)]) continue;
+        const i = ((y0 + yy - 1) * W + (x0 + xx - 1)) * 4;
+        const k = yy * pw + xx;
+        rgba[i] = chans[0][k]; rgba[i + 1] = chans[1][k]; rgba[i + 2] = chans[2][k]; rgba[i + 3] = 255;
+      }
+    }
+    done.add(box);
+  }
+}
+
+/** 一塊範圍的底是不是花的（插圖、漸層）：是的話譯文加一圈白邊（或黑邊）才看得清楚 */
+export function isBusyBackground(rgba: Uint8ClampedArray, W: number, H: number, rect: { left: number; top: number; right: number; bottom: number }): boolean {
+  const x0 = Math.max(0, Math.floor(rect.left)), x1 = Math.min(W - 1, Math.ceil(rect.right));
+  const y0 = Math.max(0, Math.floor(rect.top)), y1 = Math.min(H - 1, Math.ceil(rect.bottom));
+  if (x1 <= x0 || y1 <= y0) return false;
+  let n = 0, sum = 0, sum2 = 0;
+  const step = Math.max(1, Math.floor(Math.sqrt(((x1 - x0) * (y1 - y0)) / 4000)));
+  for (let y = y0; y <= y1; y += step) for (let x = x0; x <= x1; x += step) {
+    const i = (y * W + x) * 4;
+    const l = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+    sum += l; sum2 += l * l; n++;
+  }
+  const mean = sum / n;
+  return Math.sqrt(Math.max(0, sum2 / n - mean * mean)) > 32;
+}

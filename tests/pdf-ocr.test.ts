@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import {
-  isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid,
+  isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid, inpaintTexts, isBusyBackground,
   type OcrLine, type OcrCandidate,
 } from '../src/utils/pdfOcr';
 import { layoutSegments, type Box, type Segment } from '../src/utils/pdfLayout';
@@ -216,5 +216,70 @@ describe('layoutSegments looseParagraphs（海報上句子中間換行）', () =
   it('大字的小標題不跟下面小字的說明接在一起', () => {
     const segs = [seg('車輛不再使用', 107, 276, 308, 306), seg('請向監理機關辦理', 106, 332, 310, 355)];
     expect(layoutSegments(segs, 595, 842, undefined, { looseParagraphs: true })).toHaveLength(2);
+  });
+});
+
+describe('inpaintTexts（擦掉原文、背景圖案留著）', () => {
+  // 120 × 60 像素：上到下藍→白的漸層，中間一行深紅的字，旁邊一個綠色插圖
+  const makeBanner = () => {
+    const w = 120, h = 60;
+    const px = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const t = y / (h - 1);
+      px[i] = 80 + 170 * t; px[i + 1] = 150 + 100 * t; px[i + 2] = 240 + 10 * t; px[i + 3] = 255;
+    }
+    const fill = (x0: number, y0: number, x1: number, y1: number, c: number[]) => {
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * w + x) * 4; px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2];
+      }
+    };
+    for (let k = 0; k < 5; k++) fill(12 + k * 14, 24, 22 + k * 14, 36, [150, 20, 30]);   // 字
+    fill(100, 10, 115, 50, [30, 140, 60]);                                               // 插圖
+    return { px, w, h };
+  };
+  const at = (px: Uint8ClampedArray, w: number, x: number, y: number) => [...px.slice((y * w + x) * 4, (y * w + x) * 4 + 3)];
+
+  it('字擦掉後變回漸層的顏色，不是一整塊單色', () => {
+    const { px, w, h } = makeBanner();
+    inpaintTexts(px, w, h, [{ left: 8, top: 20, right: 86, bottom: 40 }]);
+    const mid = at(px, w, 40, 30);
+    const expected = [80 + 170 * (30 / 59), 150 + 100 * (30 / 59), 240 + 10 * (30 / 59)];
+    mid.forEach((v, c) => expect(Math.abs(v - expected[c])).toBeLessThan(25));
+    // 字的上下兩列顏色不一樣（保留漸層）
+    expect(at(px, w, 40, 21)[0]).toBeLessThan(at(px, w, 40, 39)[0]);
+  });
+
+  it('範圍外的插圖、背景一個像素都不動', () => {
+    const { px, w, h } = makeBanner();
+    const before = px.slice();
+    inpaintTexts(px, w, h, [{ left: 8, top: 20, right: 86, bottom: 40 }]);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (x >= 8 && x <= 86 && y >= 20 && y <= 40) continue;
+      const i = (y * w + x) * 4;
+      expect(px[i]).toBe(before[i]);
+    }
+  });
+
+  it('上下緊鄰的兩段字（大標題接副標題）都擦得掉', () => {
+    const { px, w, h } = makeBanner();
+    const fill = (y0: number, y1: number) => {
+      for (let y = y0; y < y1; y++) for (let x = 12; x < 80; x++) { const i = (y * w + x) * 4; px[i] = 20; px[i + 1] = 20; px[i + 2] = 60; }
+    };
+    fill(40, 48);
+    inpaintTexts(px, w, h, [{ left: 8, top: 20, right: 86, bottom: 38 }, { left: 8, top: 38, right: 86, bottom: 52 }]);
+    expect(at(px, w, 40, 30)[0]).toBeGreaterThan(120);
+    expect(at(px, w, 40, 44)[0]).toBeGreaterThan(120);
+  });
+});
+
+describe('isBusyBackground', () => {
+  it('單色底不算花，條紋算', () => {
+    const w = 40, h = 20;
+    const flat = new Uint8ClampedArray(w * h * 4).fill(230);
+    expect(isBusyBackground(flat, w, h, { left: 0, top: 0, right: 39, bottom: 19 })).toBe(false);
+    const stripes = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) stripes.fill((i % w) % 4 < 2 ? 20 : 240, i * 4, i * 4 + 3);
+    expect(isBusyBackground(stripes, w, h, { left: 0, top: 0, right: 39, bottom: 19 })).toBe(true);
   });
 });

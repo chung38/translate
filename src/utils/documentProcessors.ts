@@ -10,7 +10,7 @@ import {
   type Box, type GridLines, type LayoutBlock, type RawTextItem, type Segment,
 } from './pdfLayout';
 import {
-  OCR_PASSES, cleanOcrGrid, freeTextBox, inkBounds, isUsableOcrText, ocrLineCandidates, pickOcrLines,
+  OCR_PASSES, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
   type OcrCandidate, type OcrLine, type OcrPass,
 } from './pdfOcr';
 
@@ -2261,6 +2261,12 @@ export const processExcel = async (
 // ─────────────────────────────────────────────────────────────
 export type PdfLayoutMode = 'compare' | 'duplicate-page';
 
+/** 語言在譯文頁上的名稱：用那個語言自己的寫法，外籍讀者才看得懂 */
+const NATIVE_LANGUAGE_NAMES: Record<string, string> = {
+  繁體中文: '繁體中文', 泰文: 'ภาษาไทย', 印尼文: 'Bahasa Indonesia', 越南文: 'Tiếng Việt', 英文: 'English',
+};
+export const nativeLanguageName = (lang: string) => NATIVE_LANGUAGE_NAMES[lang] ?? lang;
+
 export const PDF_LAYOUT = {
   mode: 'compare' as PdfLayoutMode,
   pageImageScale: 2,        // 原稿頁轉圖的解析度倍率（越大越清楚、檔案越大）
@@ -2500,6 +2506,7 @@ export const processPdf = async (
             b.box = freeTextBox(pixels, pageCanvas.width, pageCanvas.height, IMG_SCALE, b, background);
           }
         }
+        for (const b of blocks) b.inpaint = true;
       } else {
         // 沒有位置資訊：從上往下排
         const lines = fallbackText
@@ -2645,6 +2652,16 @@ export const processPdf = async (
     const colors = blocks.map(({ block }) => sampleBlockColors(pixels, canvas.width, canvas.height, S, block));
 
     // 2) 蓋掉原文（只蓋字的位置，而且不超出格子，表格線才不會被蓋掉）
+    //    圖片頁（掃描檔、海報）只擦掉字的筆畫，背景圖案留著；其他的整塊塗底色
+    let painted: ImageData | null = null;
+    if (blocks.some(b => b.block.inpaint)) {
+      try {
+        painted = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      } catch {
+        painted = null;
+      }
+    }
+    const inpaintRects: { left: number; top: number; right: number; bottom: number }[] = [];
     blocks.forEach(({ block }, k) => {
       ctx.fillStyle = colors[k].background;
       for (const g of block.glyphs) {
@@ -2656,9 +2673,39 @@ export const processPdf = async (
           if (c.hasTop) t = Math.max(t, c.top + 0.9);
           if (c.hasBottom) b = Math.min(b, c.bottom - 0.9);
         }
-        if (r > l && b > t) ctx.fillRect(l, t, r - l, b - t);
+        if (!(r > l && b > t)) continue;
+        if (block.inpaint && painted) inpaintRects.push({ left: l * S, top: t * S, right: r * S, bottom: b * S });
+        else ctx.fillRect(l, t, r - l, b - t);
       }
     });
+    if (painted && inpaintRects.length) inpaintTexts(painted.data, canvas.width, canvas.height, inpaintRects);
+    // 底是花的（插圖、漸層）譯文加一圈邊，才看得清楚
+    const halo = blocks.map(({ block }) => !!painted && !!block.inpaint &&
+      isBusyBackground(painted.data, canvas.width, canvas.height,
+        { left: block.box.left * S, top: block.box.top * S, right: block.box.right * S, bottom: block.box.bottom * S }));
+    if (painted) {
+      // putImageData 用的是畫布像素；有的畫布實作會套用 scale，先還原再放回去
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.putImageData(painted, 0, 0);
+      ctx.restore();
+    }
+    const paintLine = (k: number, line: string, x: number, y: number) => {
+      if (halo[k]) {
+        const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(ctx.fillStyle));
+        const lum = m ? 0.299 * parseInt(m[1], 16) + 0.587 * parseInt(m[2], 16) + 0.114 * parseInt(m[3], 16) : 0;
+        const size = parseFloat(String(ctx.font)) || 10;
+        const fill = ctx.fillStyle;
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(1.2, size * 0.22);
+        ctx.strokeStyle = lum < 140 ? 'rgba(255,255,255,0.9)' : 'rgba(0,0,0,0.65)';
+        ctx.strokeText(line, x, y);
+        ctx.restore();
+        ctx.fillStyle = fill;
+      }
+      ctx.fillText(line, x, y);
+    };
 
     // 3) 寫上譯文
     //    先算每一段自己放得下的最大字級，再讓同一格、同一排的用同一個（取最小的），
@@ -2785,7 +2832,7 @@ export const processPdf = async (
         ctx.font = fontFor(size);
         for (const { line, li } of stackLines(k, size)) {
           ctx.fillStyle = langs.length > 1 ? TRANS_COLORS[li % TRANS_COLORS.length] : colors[k].ink;
-          ctx.fillText(line, block.box.left, baseline);
+          paintLine(k, line, block.box.left, baseline);
           baseline += size * lh;
         }
         stackDrawn.add(k);
@@ -2859,7 +2906,7 @@ export const processPdf = async (
           } else if (block.alignRight) {
             x = Math.max(box.left, box.right - ctx.measureText(line).width);
           }
-          ctx.fillText(line, x, baseline);
+          paintLine(k, line, x, baseline);
           baseline += lh;
         }
       });
@@ -2867,9 +2914,13 @@ export const processPdf = async (
 
     // 頁尾標記，方便對照
     ctx.font = fontFor(7);
-    ctx.fillStyle = '#9ca3af';
-    const tag = `${langs.length === 1 && pageLangTag ? `${langs[0]}譯文` : '譯文'}　第 ${pageIdx + 1} / ${pages.length} 頁`;
-    ctx.fillText(tag, PW - ctx.measureText(tag).width - 16, PH - 6);
+    // 頁碼給外籍讀者看：不寫中文，好幾種語言的譯文頁放在同一個檔案時加上該語言自己的名稱
+    const tag = `${langs.length === 1 && pageLangTag ? `${nativeLanguageName(langs[0])} · ` : ''}${pageIdx + 1} / ${pages.length}`;
+    const tagW = ctx.measureText(tag).width;
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillRect(PW - tagW - 19, PH - 14, tagW + 6, 11);
+    ctx.fillStyle = '#6b7280';
+    ctx.fillText(tag, PW - tagW - 16, PH - 6);
 
     return canvas;
   };
