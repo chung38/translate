@@ -10,7 +10,7 @@ import {
   type Box, type GridLines, type LayoutBlock, type RawTextItem, type Segment,
 } from './pdfLayout';
 import {
-  OCR_PASSES, OCR_RESIDUAL_PASS, OCR_BAND_PASS, missedTextBands, overlapsLine, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
+  OCR_PASSES, OCR_RESIDUAL_PASS, OCR_BAND_PASS, missedTextBands, missedSideBands, mergeLineFragments, needsRecheck, readingKey, extendedReading, scriptOf, sameReading, overlapsLine, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
   type OcrCandidate, type OcrLine, type OcrPass,
 } from './pdfOcr';
 
@@ -2429,7 +2429,7 @@ export const processPdf = async (
       const candidates: OcrCandidate[] = [];
       let fallbackText = '';
       const worker = await getOcrWorker();
-      const recognize = async (img: HTMLCanvasElement, pass: OcrPass, origin = { x: 0, y: 0 }): Promise<OcrCandidate[]> => {
+      const recognize = async (img: HTMLCanvasElement, pass: OcrPass, origin = { x: 0, y: 0 }, raw = false): Promise<OcrCandidate[]> => {
         // PSM 3 = 自動分析版面（文件）；11 = 稀疏文字（海報、圖卡上散落的字）
         await (worker as any).setParameters({
           tessedit_pageseg_mode: pass.psm,
@@ -2451,7 +2451,9 @@ export const processPdf = async (
                   .filter((w: any) => w.bbox && (w.text || '').trim())
                   .map((w: any) => ({ text: w.text, confidence: w.confidence ?? 0, box: toPt(w.bbox) })),
               };
-              found.push(...ocrLineCandidates(ocrLine, PW));
+              // raw：不篩（低信心的也留著），給「幾種方式認出一樣的字」投票用
+              if (raw) { if ((line.text || '').trim()) found.push({ text: line.text.trim(), confidence: ocrLine.confidence, box: ocrLine.box }); }
+              else found.push(...ocrLineCandidates(ocrLine, PW));
             }
           }
         }
@@ -2496,9 +2498,61 @@ export const processPdf = async (
         console.warn(`Page ${pageNum}: 補認漏掉的字失敗，略過`, residualErr);
       }
 
-      // 最後一道：直接看圖。認到的行正下方／正上方還有一條字、卻沒有任何一行蓋到
-      // （每一種辨識方式都漏掉的段落第二行），就把那一條切出來單獨再認一次。
-      // 辨識結果會因瀏覽器、裝置而有一點不同，這一道不靠整頁辨識，換了裝置也抓得到。
+      // 從圖上切一塊出來單獨認：放大縮小成幾種字高、用單行／整塊兩種模式各認一次。
+      // 短短兩三個字 Tesseract 給的信心常常很低（「貼心」只有 20 幾分），不能只看信心：
+      // 幾種方式認出一樣的字（至少兩次）就算數，雜訊每次認出來都不一樣。box 是 src 上的像素座標
+      const cropRecognize = async (src: HTMLCanvasElement, b: Box): Promise<{ best: OcrCandidate[]; agreed: OcrCandidate | null; readings: OcrCandidate[] }> => {
+        const bh = b.bottom - b.top;
+        const pad = Math.round(bh * 0.4);
+        const sx = Math.max(0, Math.floor(b.left - pad)), sy = Math.max(0, Math.floor(b.top - pad));
+        const sw = Math.min(src.width, Math.ceil(b.right + pad)) - sx, sh = Math.min(src.height, Math.ceil(b.bottom + pad)) - sy;
+        if (sw < 4 || sh < 4 || bh < 4) return { best: [], agreed: null, readings: [] };
+        let best: OcrCandidate[] = [];
+        const top = (a: OcrCandidate[]) => Math.max(-1, ...a.map(g => g.confidence));
+        const votes = new Map<string, { n: number; c: OcrCandidate }>();
+        const readings: OcrCandidate[] = [];
+        for (const target of OCR_BAND_PASS.textHeights) {
+          const k = Math.min(3, Math.max(0.25, target / bh));
+          const crop = document.createElement('canvas');
+          crop.width = Math.max(1, Math.round(sw * k));
+          crop.height = Math.max(1, Math.round(sh * k));
+          const cc = crop.getContext('2d')!;
+          (cc as any).imageSmoothingQuality = 'high';
+          cc.drawImage(src, sx, sy, sw, sh, 0, 0, crop.width, crop.height);
+          try {
+            for (const psm of OCR_BAND_PASS.psms) {
+              const rawGot = await recognize(crop, { scale: ocrScale * k, psm, channel: 'rgb' }, { x: sx / ocrScale, y: sy / ocrScale }, true);
+              const got = rawGot.filter(g => isUsableOcrText(g.text, g.confidence));
+              if (top(got) > top(best)) best = got;
+              // 這一次認出來的整段字（去掉空白、標點）
+              const merged = mergeLineFragments(rawGot.filter(g => readingKey(g.text)));
+              const key = merged.map(g => readingKey(g.text)).join('|');
+              if (!key) continue;
+              const v = votes.get(key);
+              const whole = merged.length === 1 ? merged[0] : { text: merged.map(g => g.text).join(' '), confidence: Math.min(...merged.map(g => g.confidence)), box: merged.reduce((u, g) => ({ left: Math.min(u.left, g.box.left), top: Math.min(u.top, g.box.top), right: Math.max(u.right, g.box.right), bottom: Math.max(u.bottom, g.box.bottom) }), merged[0].box) };
+              readings.push(whole);
+              if (v) { v.n++; if (whole.confidence > v.c.confidence) v.c = whole; } else votes.set(key, { n: 1, c: whole });
+            }
+          } finally {
+            crop.width = 0;
+            crop.height = 0;
+          }
+        }
+        const winner = [...votes.values()].filter(v => v.n >= 2).sort((p, q) => q.n - p.n || q.c.confidence - p.c.confidence)[0];
+        return { best, agreed: winner ? { ...winner.c, confidence: Math.max(winner.c.confidence, OCR_BAND_PASS.minConfidence) } : null, readings };
+      };
+      // 認得出來的：信心夠，或幾種方式都認出同樣的字
+      const readOk = (r: { best: OcrCandidate[]; agreed: OcrCandidate | null }, ok: (g: OcrCandidate) => boolean) => {
+        const sure = r.best.filter(g => g.confidence >= OCR_BAND_PASS.minConfidence && ok(g));
+        if (sure.length) return sure;
+        return r.agreed && ok(r.agreed) ? [r.agreed] : [];
+      };
+      const toPx = (bx: Box): Box => ({ left: bx.left * ocrScale, top: bx.top * ocrScale, right: bx.right * ocrScale, bottom: bx.bottom * ocrScale });
+      const charCount = (t: string) => (t.match(/[\u3400-\u9fff\uf900-\ufaffA-Za-z0-9\u0e00-\u0e7f]/g) || []).length;
+
+      // 最後幾道：直接看圖（辨識結果會因瀏覽器、裝置而不同，這幾道不靠整頁辨識，換了裝置也抓得到）
+      // 1) 認到的行正下方／正上方還有一條字、卻沒有任何一行蓋到（段落第二行整行漏掉）→ 切出來單獨認
+      // 2) 同一行左右緊接著還有字沒認到（「貼心提醒」只認到「提醒」）→ 那一行連同這一段一起重認
       try {
         const picks = pickOcrLines(candidates);
         if (picks.length && !isCancelledRef.current) {
@@ -2513,41 +2567,106 @@ export const processPdf = async (
             mc.fillRect((c.box.left - pad) * ocrScale, (c.box.top - pad) * ocrScale,
               (c.box.right - c.box.left + pad * 2) * ocrScale, (c.box.bottom - c.box.top + pad * 2) * ocrScale);
           }
-          const bands = missedTextBands(mc.getImageData(0, 0, mk.width, mk.height).data, mk.width, mk.height,
-            picks.map(c => ({ left: c.box.left * ocrScale, top: c.box.top * ocrScale, right: c.box.right * ocrScale, bottom: c.box.bottom * ocrScale })));
-          for (const b of bands.slice(0, 12)) {
+          const maskedPx = mc.getImageData(0, 0, mk.width, mk.height).data;
+          const srcPx = ocrSource.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, ocrSource.width, ocrSource.height).data;
+          const pickPx = picks.map(c => toPx(c.box));
+          for (const b of missedTextBands(maskedPx, mk.width, mk.height, pickPx).slice(0, 12)) {
             if (isCancelledRef.current) break;
-            const bh = b.bottom - b.top;
-            const pad = Math.round(bh * 0.4);
-            const sx = Math.max(0, b.left - pad), sy = Math.max(0, b.top - pad);
-            const sw = Math.min(mk.width, b.right + pad) - sx, sh = Math.min(mk.height, b.bottom + pad) - sy;
-            // 切出來的字縮放到約 24、30 像素高再認（中文字這個大小 Tesseract 認得最準），留信心高的那次
-            let best: OcrCandidate[] = [];
-            for (const target of OCR_BAND_PASS.textHeights) {
-              const k = Math.min(3, Math.max(0.3, target / bh));
-              const crop = document.createElement('canvas');
-              crop.width = Math.max(1, Math.round(sw * k));
-              crop.height = Math.max(1, Math.round(sh * k));
-              const cc = crop.getContext('2d')!;
-              (cc as any).imageSmoothingQuality = 'high';
-              cc.drawImage(mk, sx, sy, sw, sh, 0, 0, crop.width, crop.height);
-              try {
-                const got = (await recognize(crop, { scale: ocrScale * k, psm: OCR_BAND_PASS.psm, channel: 'rgb' }, { x: sx / ocrScale, y: sy / ocrScale }))
-                  .filter(g => g.confidence >= OCR_BAND_PASS.minConfidence && !picks.some(k2 => overlapsLine(k2, g)));
-                const top = (a: OcrCandidate[]) => Math.max(-1, ...a.map(g => g.confidence));
-                if (top(got) > top(best)) best = got;
-              } finally {
-                crop.width = 0;
-                crop.height = 0;
-              }
+            candidates.push(...readOk(await cropRecognize(mk, b), g => !picks.some(k2 => overlapsLine(k2, g))));
+          }
+          for (const { box: b, line, punct } of missedSideBands(maskedPx, mk.width, mk.height, pickPx, srcPx).slice(0, 16)) {
+            if (isCancelledRef.current) break;
+            const lp = pickPx[line];
+            if (punct) {
+              // 句尾標點：同一行的框放寬，把它一起擦掉（不用再認）
+              const k0 = picks[line];
+              candidates.push({ ...k0, confidence: k0.confidence + 0.5, box: { left: Math.min(k0.box.left, b.left / ocrScale), top: k0.box.top, right: Math.max(k0.box.right, b.right / ocrScale), bottom: k0.box.bottom } });
+              continue;
             }
-            candidates.push(...best);
+            const union = { left: Math.min(b.left, lp.left), top: Math.min(b.top, lp.top), right: Math.max(b.right, lp.right), bottom: Math.max(b.bottom, lp.bottom) };
+            const r = await cropRecognize(ocrSource, union);
+            // 連同那一行一起認：要包含原本那一行的字，多出來的字數要跟那一段的寬度對得上，
+            // 而且至少兩種方式認出一樣的結果（不然常是標號圓圈、圖示被認成字）
+            const glyphH = (lp.bottom - lp.top) * 0.8;
+            const extra = extendedReading(picks[line].text, r.readings, (b.right - b.left) / (glyphH * 0.75));
+            if (extra) candidates.push({ ...extra, confidence: Math.max(extra.confidence, picks[line].confidence) });
+          }
+          // 3) 框的寬度放得下的字比認到的多（「遭受處罰」的框只認出「遭受處」）：整行重認，補上少的字
+          for (const c of picks) {
+            if (isCancelledRef.current) break;
+            const chars = readingKey(c.text);
+            if (!/^[\u3400-\u9fff]+$/.test(chars)) continue;
+            const h = c.box.bottom - c.box.top;
+            const room = (c.box.right - c.box.left) / (h * 1.1);
+            const missing = room - [...chars].length;
+            if (missing < 0.8) continue;
+            const r = await cropRecognize(ocrSource, toPx(c.box));
+            const extra = extendedReading(c.text, r.readings, missing + 0.5);
+            if (extra) candidates.push({ ...extra, confidence: Math.max(extra.confidence, c.confidence) + 0.5 });
           }
           mk.width = 0;
           mk.height = 0;
         }
       } catch (bandErr) {
-        console.warn(`Page ${pageNum}: 檢查漏掉的行失敗，略過`, bandErr);
+        console.warn(`Page ${pageNum}: 檢查漏掉的字失敗，略過`, bandErr);
+      }
+
+      // 3) 很短的、或中文頁上一小段英文（標誌、插圖常被認成「deen,」「日一」這種字）：單獨再認一次，
+      //    兩次認出來不一樣就當雜訊不要，原圖留著，不擦也不翻
+      let finalPicks = mergeLineFragments(pickOcrLines(candidates));
+      try {
+        const all = finalPicks.map(c => c.text).join('');
+        const cjk = (all.match(/[\u3400-\u9fff\uf900-\ufaff]/g) || []).length;
+        const cjkPage = cjk >= charCount(all) * 0.6;
+        const keep: OcrCandidate[] = [];
+        for (const c of finalPicks) {
+          if (isCancelledRef.current || !needsRecheck(c, cjkPage)) { keep.push(c); continue; }
+          const r = await cropRecognize(ocrSource, toPx(c.box));
+          // 純中文的短字（「貼心」）信心常常很低：幾種方式認出一樣就算；
+          // 夾英文字母的、中文頁上的英文（多半是插圖、標誌）要信心夠高才算
+          const pureCjk = /[\u3400-\u9fff]/.test(c.text) && !/[A-Za-z]{2,}/.test(c.text);
+          const got = [...r.best, ...(r.agreed && pureCjk ? [r.agreed] : [])];
+          const need = pureCjk ? OCR_BAND_PASS.recheckConfidence : OCR_BAND_PASS.junkConfidence;
+          // 中文字信心很高的照樣留（漏翻留在頁面上比多翻一個雜訊糟）
+          const sure = pureCjk && c.confidence >= OCR_BAND_PASS.sureConfidence;
+          if (sure || got.some(g => g.confidence >= need && sameReading(c.text, g.text))) keep.push(c);
+          else console.log(`Page ${pageNum}: 「${c.text}」單獨再認對不上，當雜訊略過`);
+        }
+        finalPicks = keep;
+      } catch (recheckErr) {
+        console.warn(`Page ${pageNum}: 再確認短字失敗，略過`, recheckErr);
+      }
+
+      // 4) 自動檢查：照譯文頁的做法把認到的字擦掉，整頁再認一次；
+      //    擦完還認得出中文的地方，就是前面每一道都漏掉的，補進來一起翻
+      try {
+        if (finalPicks.length && !isCancelledRef.current) {
+          const chk = document.createElement('canvas');
+          chk.width = ocrSource.width;
+          chk.height = ocrSource.height;
+          const cctx = chk.getContext('2d', { willReadFrequently: true })!;
+          cctx.drawImage(ocrSource, 0, 0);
+          const img = cctx.getImageData(0, 0, chk.width, chk.height);
+          inpaintTexts(img.data, chk.width, chk.height, finalPicks.map(c => {
+            const pad = (c.box.bottom - c.box.top) * 0.12;
+            return { left: (c.box.left - pad) * ocrScale, top: (c.box.top - pad) * ocrScale, right: (c.box.right + pad) * ocrScale, bottom: (c.box.bottom + pad) * ocrScale };
+          }));
+          cctx.putImageData(img, 0, 0);
+          const left = await recognize(chk, OCR_RESIDUAL_PASS(ocrScale));
+          chk.width = 0;
+          chk.height = 0;
+          const leftovers = left.filter(g =>
+            (g.text.match(/[\u3400-\u9fff]/g) || []).length >= 2 &&
+            g.confidence >= OCR_BAND_PASS.leftoverConfidence &&
+            scriptOf(g.text) === 'cjk' &&
+            !finalPicks.some(k => overlapsLine(k, g)));
+          if (leftovers.length) {
+            console.log(`Page ${pageNum}: 擦完還有沒翻到的字，補上：${leftovers.map(g => g.text).join('、')}`);
+            finalPicks = mergeLineFragments([...finalPicks, ...leftovers]);
+          }
+        }
+      } catch (leftErr) {
+        console.warn(`Page ${pageNum}: 擦完再檢查失敗，略過`, leftErr);
       }
       if (ocrSource !== canvas) { ocrSource.width = 0; ocrSource.height = 0; }
       canvas.width = 0;
@@ -2560,7 +2679,7 @@ export const processPdf = async (
       } catch {
         pixels = null;
       }
-      const ocrSegments: Segment[] = pickOcrLines(candidates).map(c => {
+      const ocrSegments: Segment[] = finalPicks.map(c => {
         const measured = inkBounds(pixels, pageCanvas.width, pageCanvas.height, IMG_SCALE, c.box);
         const ink: Box = measured
           ? { left: measured.left, top: measured.top, right: measured.right, bottom: measured.bottom }

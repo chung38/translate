@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import {
-  missedTextBands,
+  missedTextBands, missedSideBands, mergeLineFragments, extendedReading, needsRecheck,
   isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid, inpaintTexts, isBusyBackground, overlapsLine,
   type OcrLine, type OcrCandidate,
 } from '../src/utils/pdfOcr';
@@ -361,5 +361,59 @@ describe('missedTextBands', () => {
     const a = blank();
     chars(a, 20, 58, 4);
     expect(missedTextBands(a, W, H, [line1, { left: 20, top: 58, right: 114, bottom: 78 }])).toEqual([]);
+  });
+});
+
+describe('漏字補認的判斷', () => {
+  const c = (text: string, left: number, right: number, top = 10, bottom = 30, confidence = 90) => ({ text, confidence, box: { left, top, right, bottom } });
+
+  it('同一行被切成兩段的接回一句（大標題「外籍朋友請」＋「注意！」）', () => {
+    const out = mergeLineFragments([c('外籍朋友請', 10, 110), c('注意！', 114, 170), c('離境前務必', 10, 110, 40, 60)]);
+    expect(out.map(o => o.text)).toEqual(['外籍朋友請注意！', '離境前務必']);
+    expect(out[0].box.right).toBe(170);
+  });
+
+  it('中文跟插圖認成的英文亂碼不接在一起', () => {
+    const out = mergeLineFragments([c('外籍朋友請注意', 10, 150), c('CONTE 崗誠', 155, 260)]);
+    expect(out).toHaveLength(2);
+  });
+
+  it('連同旁邊一起重認：包含原本那一行、多出的字對得上、至少兩次一樣才算', () => {
+    const r = (text: string) => c(text, 0, 100);
+    expect(extendedReading('提醒:', [r('貼心提醒二'), r('貼心提醒'), r('貼心提醒'), r('貼心提醒二'), r('貼心提醒')], 2)?.text).toBe('貼心提醒');
+    // 多出來的是數字、符號（旁邊的圖示）→ 不算
+    expect(extendedReading('外籍朋友請注意', [r('0外籍朋友請注意/'), r('0外籍朋友請注意/')], 2)).toBeNull();
+    // 只出現一次 → 不算
+    expect(extendedReading('遭受處', [r('遭受處罰'), r('遭受處及'), r('遭受處六')], 1.5)).toBeNull();
+    expect(extendedReading('遭受處', [r('遭受處罰'), r('遭受處罰'), r('遭受處六')], 1.5)?.text).toBe('遭受處罰');
+  });
+
+  it('短字、中文頁上的英文亂碼要再確認一次', () => {
+    expect(needsRecheck(c('貼心', 0, 40), true)).toBe(true);
+    expect(needsRecheck(c('deen,', 0, 80), true)).toBe(true);
+    expect(needsRecheck(c('CONTE 崗誠', 0, 200), true)).toBe(true);
+    expect(needsRecheck(c('Rae oa 100 LER', 0, 200, 10, 30, 60), true)).toBe(true);
+    expect(needsRecheck(c('請向監理機關辦理報廢', 0, 200), true)).toBe(false);
+    expect(needsRecheck(c('Local Tax Bureau, Changhua County', 0, 300, 10, 30, 92), true)).toBe(false);
+  });
+
+  it('同一行旁邊同色的字找得到；句尾的驚嘆號另外標成標點', () => {
+    const W = 400, H = 60;
+    const a = new Uint8ClampedArray(W * H * 4).fill(255);
+    const rect = (px: Uint8ClampedArray, x0: number, y0: number, x1: number, y1: number) => {
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * W + x) * 4; px[i] = 200; px[i + 1] = 30; px[i + 2] = 40; }
+    };
+    const orig = a.slice();
+    // 原本那一行（在原圖上），已經塗白的圖上看不到
+    for (let k = 0; k < 4; k++) { rect(orig, 150 + k * 24, 20, 150 + k * 24 + 20, 24); rect(orig, 158 + k * 24, 20, 161 + k * 24, 40); }
+    // 左邊漏掉的兩個字（兩張圖都有）
+    for (const px of [a, orig]) for (let k = 0; k < 2; k++) { rect(px, 100 + k * 24, 20, 100 + k * 24 + 20, 24); rect(px, 100 + k * 24, 30, 100 + k * 24 + 20, 33); rect(px, 108 + k * 24, 20, 111 + k * 24, 40); }
+    // 右邊句尾的「！」
+    for (const px of [a, orig]) { rect(px, 252, 20, 256, 33); rect(px, 252, 36, 256, 40); }
+    const found = missedSideBands(a, W, H, [{ left: 148, top: 18, right: 246, bottom: 42 }], orig);
+    const text = found.find(f => !f.punct), punct = found.find(f => f.punct);
+    expect(text?.box.left).toBeLessThanOrEqual(101);
+    expect(text?.box.right).toBeGreaterThanOrEqual(140);
+    expect(punct?.box.left).toBeGreaterThanOrEqual(250);
   });
 });

@@ -23,7 +23,7 @@ export interface OcrPass {
   /** 相對於 PDF pt 的解析度倍率 */
   scale: number;
   /** Tesseract 版面模式：3 = 自動分析版面（文件），11 = 稀疏文字（海報、圖卡） */
-  psm: '3' | '7' | '11';
+  psm: '3' | '6' | '7' | '11';
   /** 'green' = 只用綠色通道（紅字、橘字會變成深色，比較好認） */
   channel: 'rgb' | 'green';
 }
@@ -258,7 +258,17 @@ export function pickOcrLines(candidates: OcrCandidate[]): OcrCandidate[] {
 }
 
 /** 單獨再認一條漏掉的字：Tesseract「單行」模式 */
-export const OCR_BAND_PASS = { psm: '7' as const, minConfidence: 60, textHeights: [24, 30] };
+export const OCR_BAND_PASS = {
+  psms: ['7', '6'] as ('6' | '7')[],
+  minConfidence: 60, recheckConfidence: 60, junkConfidence: 78, sureConfidence: 88,
+  /** 擦完再認一次還認得出來的中文：信心要這麼高才補（太低的多半是擦過的痕跡） */
+  leftoverConfidence: 70,
+  /** 切出來的字縮放到這幾種字高各認一次 */
+  textHeights: [24, 32, 48],
+};
+
+/** 比對兩次辨識結果用：只留看得懂的字（中文、泰文、英文字母、數字），英文不分大小寫 */
+export const readingKey = (t: string) => (t.match(MEANINGFUL_RE) || []).join('').toLowerCase();
 
 /**
  * 找「認到的行旁邊還有字、卻沒有任何一行蓋到」的地方（像素座標）。
@@ -332,6 +342,180 @@ export function missedTextBands(rgba: Pixels, W: number, H: number, lines: Box[]
     }
   }
   return found;
+}
+
+/**
+ * 同一行左右兩邊緊接著還有字、卻沒被認到（例：「貼心提醒」只認到「提醒」、「遭受處罰」只認到「遭受處」）。
+ * 回傳那一段字的範圍和它屬於哪一行（像素座標），呼叫的地方把「那一行＋這一段」一起切出來重認。
+ * rgba 是已經把認到的行塗白的圖。
+ */
+export function missedSideBands(rgba: Pixels, W: number, H: number, lines: Box[], orig?: Pixels): { box: Box; line: number; punct?: boolean }[] {
+  const found: { box: Box; line: number; punct?: boolean }[] = [];
+  lines.forEach((l, li) => {
+    const lh = l.bottom - l.top;
+    if (lh < 8) return;
+    const y0 = Math.max(0, Math.floor(l.top + lh * 0.1)), y1 = Math.min(H - 1, Math.ceil(l.bottom - lh * 0.1));
+    // 這一行上下邊緣的底色
+    const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+    for (let x = Math.max(0, Math.floor(l.left - lh * 3)); x <= Math.min(W - 1, Math.ceil(l.right + lh * 3)); x += 2) {
+      for (const y of [Math.floor(l.top - lh * 0.3), Math.ceil(l.bottom + lh * 0.3)]) {
+        if (y < 0 || y >= H) continue;
+        const i = (y * W + x) * 4;
+        rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+      }
+    }
+    if (!rs.length) return;
+    const med = (a: number[]) => a.sort((p, q) => p - q)[Math.floor(a.length / 2)];
+    const bg = [med(rs), med(gs), med(bs)];
+    const colInk = (x: number) => {
+      let n = 0;
+      for (let y = y0; y <= y1; y++) {
+        const i = (y * W + x) * 4;
+        if (Math.max(Math.abs(rgba[i] - bg[0]), Math.abs(rgba[i + 1] - bg[1]), Math.abs(rgba[i + 2] - bg[2])) > OCR_RULES.inkThreshold + 20) n++;
+      }
+      return n;
+    };
+    // 這一行字本身的顏色（原圖上跟底色差很多的像素）：旁邊那一段要是同一種顏色的字才算
+    const inkColor = (px: Pixels, bx: Box): number[] | null => {
+      const r: number[] = [], g: number[] = [], b: number[] = [];
+      const step = Math.max(1, Math.floor(Math.sqrt(((bx.right - bx.left) * (bx.bottom - bx.top)) / 4000)));
+      for (let y = Math.max(0, Math.floor(bx.top)); y < Math.min(H, bx.bottom); y += step) {
+        for (let x = Math.max(0, Math.floor(bx.left)); x < Math.min(W, bx.right); x += step) {
+          const i = (y * W + x) * 4;
+          if (Math.max(Math.abs(px[i] - bg[0]), Math.abs(px[i + 1] - bg[1]), Math.abs(px[i + 2] - bg[2])) <= OCR_RULES.inkThreshold + 20) continue;
+          r.push(px[i]); g.push(px[i + 1]); b.push(px[i + 2]);
+        }
+      }
+      return r.length >= 8 ? [med(r), med(g), med(b)] : null;
+    };
+    const lineInk = orig ? inkColor(orig, l) : null;
+    for (const dir of [-1, 1] as const) {
+      // 從這一行的邊往外走：先碰到的那一團字（中間空白超過 0.8 個字高就停）
+      const start = Math.round(dir < 0 ? l.left - 2 : l.right + 2);
+      const limit = Math.round(lh * 5);
+      let first = -1, last = -1, blank = 0, ink = 0, cols = 0;
+      for (let k = 0; k < limit; k++) {
+        const x = start + dir * k;
+        if (x < 0 || x >= W) break;
+        const n = colInk(x);
+        if (n >= 2) {
+          if (first < 0) { if (k > lh * 0.8) break; first = x; }
+          last = x; blank = 0; ink += n; cols++;
+        } else if (first >= 0 && ++blank > lh * 0.8) break;
+      }
+      if (first < 0) continue;
+      const left = Math.min(first, last), right = Math.max(first, last) + 1;
+      const w = right - left;
+      const box = { left, top: l.top, right, bottom: l.bottom };
+      if (lines.some((o, oi) => oi !== li && overlapArea(o, box) > area(box) * 0.3)) continue;
+      const bandInk = lineInk ? inkColor(rgba, box) : null;
+      const sameInk = !!lineInk && !!bandInk && Math.max(...bandInk.map((c, j) => Math.abs(c - lineInk[j]))) <= 80;
+      // 窄窄一點、跟字同色：句尾的「！」「：」沒被框進去，譯文頁上會留一個孤零零的驚嘆號 → 一起擦掉
+      if (w < lh * 0.5) {
+        if (sameInk && w >= lh * 0.08) found.push({ box, line: li, punct: true });
+        continue;
+      }
+      const density = ink / (w * (y1 - y0 + 1));
+      // 實心圖示、色塊不算字
+      if (density < 0.06 || density > 0.55 || cols < w * 0.3) continue;
+      if (lineInk && bandInk && !sameInk) continue;
+      found.push({ box, line: li });
+    }
+  });
+  return found;
+}
+
+/**
+ * 同一行被認成好幾段的（「外籍朋友請」＋「注意！」、「請向監理機關辦理」＋「報廢」）接回一段：
+ * 分開送去翻，每一段都只剩半句話，譯文會怪（例：大標題翻成「登記的朋友」）。
+ */
+/** 一段字主要是哪一種：cjk（中文過半）、latin（英文字母過半）、other */
+export function scriptOf(t: string): 'cjk' | 'latin' | 'other' {
+  const chars = t.match(MEANINGFUL_RE) || [];
+  if (!chars.length) return 'other';
+  const cjk = chars.filter(c => CJK_RE.test(c)).length, latin = chars.filter(c => /[A-Za-z]/.test(c)).length;
+  return cjk > chars.length * 0.5 ? 'cjk' : latin > chars.length * 0.5 ? 'latin' : 'other';
+}
+
+export function mergeLineFragments(picks: OcrCandidate[]): OcrCandidate[] {
+  const out = picks.map(c => ({ ...c, box: { ...c.box } }));
+  let merged = true;
+  while (merged) {
+    merged = false;
+    out.sort((a, b) => a.box.left - b.box.left);
+    outer: for (let i = 0; i < out.length; i++) {
+      for (let j = 0; j < out.length; j++) {
+        if (i === j) continue;
+        const a = out[i], b = out[j];
+        if (b.box.left < a.box.left) continue;
+        const ha = a.box.bottom - a.box.top, hb = b.box.bottom - b.box.top;
+        const h = Math.min(ha, hb);
+        if (h <= 0 || Math.max(ha, hb) > h * 1.45) continue;
+        const vOverlap = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+        if (vOverlap < h * 0.6) continue;
+        const gap = b.box.left - a.box.right;
+        if (gap < -h * 0.3 || gap > h * 0.9) continue;
+        // 一段是中文、另一段大半是英文字母（插圖、標誌被認成「CONTE 崗誠」）：不接
+        if (scriptOf(a.text) !== scriptOf(b.text)) continue;
+        const cjkJoin = CJK_EDGE_RE.test(a.text.trim().slice(-1)) || CJK_EDGE_RE.test(b.text.trim().slice(0, 1));
+        a.text = a.text.trim() + (cjkJoin ? '' : ' ') + b.text.trim();
+        a.confidence = Math.min(a.confidence, b.confidence);
+        a.box = unionBox([a.box, b.box]);
+        out.splice(j, 1);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  return out.sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left);
+}
+
+/**
+ * 一行連同旁邊漏掉的那一段一起重認的幾次結果裡，挑出「包含原本那一行、多出幾個字」而且至少兩次一樣的。
+ * maxExtra：旁邊那一段最多放得下幾個字。
+ */
+export function extendedReading(lineText: string, readings: OcrCandidate[], maxExtra: number): OcrCandidate | null {
+  const base = readingKey(lineText);
+  if (!base) return null;
+  const baseChars = [...base];
+  const votes = new Map<string, { n: number; c: OcrCandidate }>();
+  for (const r of readings) {
+    const key = readingKey(r.text);
+    const extra = [...key].length - baseChars.length;
+    if (extra < 1 || extra > Math.ceil(maxExtra) + 1) continue;
+    // 原本那一行的字要差不多都在
+    const pool = [...key];
+    // 多出來的字要跟原本那一行同一種字（中文行多出「0」「/」多半是旁邊的圖示、標號）
+    const leftover = [...key].filter(ch => !baseChars.includes(ch));
+    if (CJK_RE.test(base) && leftover.some(ch => !CJK_RE.test(ch))) continue;
+    let hit = 0;
+    for (const ch of baseChars) { const k = pool.indexOf(ch); if (k >= 0) { hit++; pool.splice(k, 1); } }
+    if (hit < baseChars.length * 0.8) continue;
+    const v = votes.get(key);
+    if (v) { v.n++; if (r.confidence > v.c.confidence) v.c = r; } else votes.set(key, { n: 1, c: r });
+  }
+  const best = [...votes.values()].filter(v => v.n >= 2).sort((p, q) => q.n - p.n || q.c.confidence - p.c.confidence)[0];
+  return best ? best.c : null;
+}
+
+/** 一個候選需不需要再確認：很短（三個字以內），或是中文頁上的一小段英文（常是標誌、插圖認錯） */
+export function needsRecheck(c: OcrCandidate, cjkPage: boolean): boolean {
+  const chars = (c.text.match(MEANINGFUL_RE) || []).length;
+  if (chars <= 3) return true;
+  const latinOnly = !CJK_RE.test(c.text) && /[A-Za-z]/.test(c.text);
+  if (cjkPage && latinOnly && c.text.trim().split(/\s+/).length <= 2 && !/\d/.test(c.text)) return true;
+  // 中文頁上信心不高的英文（插圖、城市剪影被認成「Rae oa 100 LER」）
+  if (cjkPage && latinOnly && c.confidence < OCR_BAND_PASS.junkConfidence + 7) return true;
+  // 中文頁上中文夾一串英文字母（「CONTE 崗誠」）：多半是插圖認錯
+  const letters = (c.text.match(/[A-Za-z]/g) || []).length;
+  return cjkPage && CJK_RE.test(c.text) && letters >= 3 && letters >= chars * 0.3;
+}
+
+/** 單獨重認的結果跟原本的一樣嗎（一半以上的字相同） */
+export function sameReading(a: string, b: string): boolean {
+  const ca = a.match(MEANINGFUL_RE) || [], cb = new Set((b.match(MEANINGFUL_RE) || []).map(x => x.toLowerCase()));
+  if (!ca.length || !cb.size) return false;
+  return ca.filter(x => cb.has(x.toLowerCase())).length / ca.length >= 0.5;
 }
 
 // ── 用頁面圖片量出真正的字框 ────────────────────────────────
