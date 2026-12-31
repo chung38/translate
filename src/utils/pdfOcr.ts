@@ -35,6 +35,9 @@ export const OCR_PASSES: OcrPass[] = [
   { scale: 1.5, psm: '3', channel: 'green' },
 ];
 
+/** 把認到的字塗白之後再認一次（補漏掉的行）：稀疏文字模式，用最高解析度 */
+export const OCR_RESIDUAL_PASS = (scale: number): OcrPass => ({ scale, psm: '11', channel: 'rgb' });
+
 export const OCR_RULES = {
   /** 低於這個信心的行不要（多半是圖形雜訊） */
   minConfidence: 55,
@@ -191,6 +194,32 @@ const scoreOf = (c: OcrCandidate) => {
   return c.confidence * Math.sqrt(Math.max(1, chars));
 };
 
+const meaningfulChars = (t: string) => t.match(MEANINGFUL_RE) || [];
+
+/**
+ * 兩個候選是不是「同一行字」：框重疊得夠多，而且是同一行（上下重疊一半以上）或字差不多。
+ * 只看框重疊會出事：某一種辨識方式把兩行字框成一大塊，下面那一行（例：「遭受處罰」）
+ * 就被當成重複而丟掉，譯文頁上留下沒翻、也沒擦掉的中文。
+ */
+/** 補認出來的字如果跟已經有的行重疊（塗白的邊緣殘字），就不要 */
+export function overlapsLine(kept: OcrCandidate, extra: OcrCandidate): boolean {
+  const ov = overlapArea(kept.box, extra.box);
+  return ov > 0 && ov / Math.max(1e-6, area(extra.box)) > 0.2;
+}
+
+function sameSpot(a: OcrCandidate, b: OcrCandidate): boolean {
+  const ov = overlapArea(a.box, b.box);
+  if (!(ov > 0 && ov / Math.max(1e-6, Math.min(area(a.box), area(b.box))) > OCR_RULES.overlapRatio)) return false;
+  const ha = a.box.bottom - a.box.top, hb = b.box.bottom - b.box.top;
+  const vOverlap = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+  if (vOverlap >= Math.min(ha, hb) * 0.5 && Math.abs(ha - hb) < Math.max(ha, hb) * 0.6) return true;
+  // 高度差很多（一個框包了兩行）：字大部分一樣才算同一行
+  const [small, big] = meaningfulChars(a.text).length <= meaningfulChars(b.text).length ? [a, b] : [b, a];
+  const bigChars = new Set(meaningfulChars(big.text));
+  const sc = meaningfulChars(small.text);
+  return sc.length > 0 && sc.filter(ch => bigChars.has(ch)).length / sc.length >= 0.6;
+}
+
 /**
  * 好幾種辨識方式的候選合在一起：同一個位置只留分數最高的一個。
  * 回傳時由上往下、由左往右排好。
@@ -200,10 +229,7 @@ export function pickOcrLines(candidates: OcrCandidate[]): OcrCandidate[] {
   const kept: OcrCandidate[] = [];
   const dropped: { c: OcrCandidate; by: OcrCandidate }[] = [];
   for (const c of sorted) {
-    const by = kept.find(k => {
-      const ov = overlapArea(k.box, c.box);
-      return ov > 0 && ov / Math.max(1e-6, Math.min(area(k.box), area(c.box))) > OCR_RULES.overlapRatio;
-    });
+    const by = kept.find(k => sameSpot(k, c));
     if (by) dropped.push({ c, by });
     else kept.push({ ...c, box: { ...c.box } });
   }

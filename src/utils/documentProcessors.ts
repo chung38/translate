@@ -10,7 +10,7 @@ import {
   type Box, type GridLines, type LayoutBlock, type RawTextItem, type Segment,
 } from './pdfLayout';
 import {
-  OCR_PASSES, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
+  OCR_PASSES, OCR_RESIDUAL_PASS, overlapsLine, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
   type OcrCandidate, type OcrLine, type OcrPass,
 } from './pdfOcr';
 
@@ -2429,39 +2429,71 @@ export const processPdf = async (
       const candidates: OcrCandidate[] = [];
       let fallbackText = '';
       const worker = await getOcrWorker();
+      const recognize = async (img: HTMLCanvasElement, pass: OcrPass): Promise<OcrCandidate[]> => {
+        // PSM 3 = 自動分析版面（文件）；11 = 稀疏文字（海報、圖卡上散落的字）
+        await (worker as any).setParameters({
+          tessedit_pageseg_mode: pass.psm,
+          preserve_interword_spaces: '1',
+        });
+        const { data } = await worker.recognize(img as any, {}, { blocks: true, text: true });
+        if (!fallbackText) fallbackText = data.text || '';
+        const toPt = (b: any) => ({ left: b.x0 / pass.scale, top: b.y0 / pass.scale, right: b.x1 / pass.scale, bottom: b.y1 / pass.scale });
+        const found: OcrCandidate[] = [];
+        for (const block of (data as any).blocks || []) {
+          for (const paragraph of block.paragraphs || []) {
+            for (const line of paragraph.lines || []) {
+              if (!line.bbox) continue;
+              const ocrLine: OcrLine = {
+                text: line.text,
+                confidence: line.confidence ?? 0,
+                box: toPt(line.bbox),
+                words: (line.words || [])
+                  .filter((w: any) => w.bbox && (w.text || '').trim())
+                  .map((w: any) => ({ text: w.text, confidence: w.confidence ?? 0, box: toPt(w.bbox) })),
+              };
+              found.push(...ocrLineCandidates(ocrLine, PW));
+            }
+          }
+        }
+        return found;
+      };
       for (const pass of OCR_PASSES) {
         if (isCancelledRef.current) throw new Error('Cancelled');
         const img = passImage(pass);
         try {
-          // PSM 3 = 自動分析版面（文件）；11 = 稀疏文字（海報、圖卡上散落的字）
-          await (worker as any).setParameters({
-            tessedit_pageseg_mode: pass.psm,
-            preserve_interword_spaces: '1',
-          });
-          const { data } = await worker.recognize(img as any, {}, { blocks: true, text: true });
-          if (!fallbackText) fallbackText = data.text || '';
-          const toPt = (b: any) => ({ left: b.x0 / pass.scale, top: b.y0 / pass.scale, right: b.x1 / pass.scale, bottom: b.y1 / pass.scale });
-          for (const block of (data as any).blocks || []) {
-            for (const paragraph of block.paragraphs || []) {
-              for (const line of paragraph.lines || []) {
-                if (!line.bbox) continue;
-                const ocrLine: OcrLine = {
-                  text: line.text,
-                  confidence: line.confidence ?? 0,
-                  box: toPt(line.bbox),
-                  words: (line.words || [])
-                    .filter((w: any) => w.bbox && (w.text || '').trim())
-                    .map((w: any) => ({ text: w.text, confidence: w.confidence ?? 0, box: toPt(w.bbox) })),
-                };
-                candidates.push(...ocrLineCandidates(ocrLine, PW));
-              }
-            }
-          }
+          candidates.push(...await recognize(img, pass));
         } catch (passErr) {
           console.warn(`Page ${pageNum}: 有一種 OCR 方式失敗，略過`, pass, passErr);
         } finally {
           if (img !== ocrSource) { img.width = 0; img.height = 0; }
         }
+      }
+
+      // 再補一次：把已經認到的字塗白，剩下的再認一遍。
+      // 海報上旁邊字多、底色花的時候，有些行（例：第 3 點的「遭受處罰」）每一種方式都會漏掉，
+      // 譯文頁上就留著沒翻、也沒擦掉的中文。字少了之後 OCR 比較容易認出這些漏掉的行。
+      try {
+        const firstPick = pickOcrLines(candidates);
+        if (firstPick.length && !isCancelledRef.current) {
+          const masked = document.createElement('canvas');
+          masked.width = ocrSource.width;
+          masked.height = ocrSource.height;
+          const mctx = masked.getContext('2d')!;
+          mctx.drawImage(ocrSource, 0, 0);
+          mctx.fillStyle = '#ffffff';
+          for (const c of firstPick) {
+            const pad = (c.box.bottom - c.box.top) * 0.15;
+            mctx.fillRect((c.box.left - pad) * ocrScale, (c.box.top - pad) * ocrScale,
+              (c.box.right - c.box.left + pad * 2) * ocrScale, (c.box.bottom - c.box.top + pad * 2) * ocrScale);
+          }
+          const residualPass = OCR_RESIDUAL_PASS(ocrScale);
+          const extra = await recognize(masked, residualPass);
+          masked.width = 0;
+          masked.height = 0;
+          candidates.push(...extra.filter(e => !firstPick.some(k => overlapsLine(k, e))));
+        }
+      } catch (residualErr) {
+        console.warn(`Page ${pageNum}: 補認漏掉的字失敗，略過`, residualErr);
       }
       if (ocrSource !== canvas) { ocrSource.width = 0; ocrSource.height = 0; }
       canvas.width = 0;

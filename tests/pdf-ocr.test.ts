@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import {
-  isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid, inpaintTexts, isBusyBackground,
+  isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid, inpaintTexts, isBusyBackground, overlapsLine,
   type OcrLine, type OcrCandidate,
 } from '../src/utils/pdfOcr';
 import { layoutSegments, type Box, type Segment } from '../src/utils/pdfLayout';
@@ -107,6 +107,19 @@ describe('pickOcrLines', () => {
     const [p] = pickOcrLines([short, long]);
     expect(p.text).toBe('外籍朋友請');
     expect(p.box.right).toBe(560);
+  });
+
+  it('某一種方式把兩行框成一大塊：下面那一行不會被當成重複丟掉（譯文頁才不會留下「遭受處罰」）', () => {
+    const twoLines: OcrCandidate = { text: '避免稅款逾期未繳或違規使用', confidence: 90, box: box(100, 650, 372, 700) };
+    const below: OcrCandidate = { text: '遭受處罰', confidence: 88, box: box(100, 679, 181, 697) };
+    const texts = pickOcrLines([twoLines, below]).map(p => p.text);
+    expect(texts).toEqual(['避免稅款逾期未繳或違規使用', '遭受處罰']);
+  });
+
+  it('同一行、字也一樣的還是只留一個', () => {
+    const a: OcrCandidate = { text: '遭受處罰', confidence: 92, box: box(100, 678, 181, 697) };
+    const b: OcrCandidate = { text: '遭受處六', confidence: 80, box: box(100, 677, 182, 698) };
+    expect(pickOcrLines([a, b])).toHaveLength(1);
   });
 
   it('稅務局海報：每一段都找得到（原本第 3 點、貼心提醒的內文、大標題整段漏掉）', () => {
@@ -281,5 +294,13 @@ describe('isBusyBackground', () => {
     const stripes = new Uint8ClampedArray(w * h * 4);
     for (let i = 0; i < w * h; i++) stripes.fill((i % w) % 4 < 2 ? 20 : 240, i * 4, i * 4 + 3);
     expect(isBusyBackground(stripes, w, h, { left: 0, top: 0, right: 39, bottom: 19 })).toBe(true);
+  });
+});
+
+describe('overlapsLine（補認時塗白邊緣的殘字不要）', () => {
+  it('大部分落在已有的行裡就不要，另外一行就要', () => {
+    const kept: OcrCandidate = { text: '車輛已移轉', confidence: 90, box: box(119, 449, 273, 479) };
+    expect(overlapsLine(kept, { text: '車輛', confidence: 70, box: box(105, 449, 140, 479) })).toBe(true);
+    expect(overlapsLine(kept, { text: '遭受處罰', confidence: 88, box: box(100, 679, 181, 697) })).toBe(false);
   });
 });
