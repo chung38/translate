@@ -43,7 +43,7 @@ import { api, errorMessage, type Credit } from './utils/api';
 import { inspectFile, type Preflight } from './utils/filePreflight';
 import { verifySentMessage, verifySendError, VERIFY_FIRST_MESSAGE } from './utils/verifyEmail';
 import { processDocx, processExcel, processPdf, processPptx } from './utils/documentProcessors';
-import type { PptxLayoutMode, PdfLayoutMode, ContentMode, DocxUpdateReport } from './utils/documentProcessors';
+import type { PptxLayoutMode, ContentMode, DocxUpdateReport } from './utils/documentProcessors';
 import { 
   auth, 
   db, 
@@ -226,8 +226,6 @@ export default function App() {
   const [outputMode, setOutputMode] = useState<'combined' | 'separate'>('combined');
   // PPTX 版面模式：append = 同一頁雙語對照；duplicate-slide = 另外插一頁純譯文
   const [pptxLayoutMode, setPptxLayoutMode] = useState<PptxLayoutMode>('append');
-  // PDF 版面模式：compare = 原文／譯文對照條列；duplicate-page = 一頁原檔、一頁翻譯
-  const [pdfLayoutMode, setPdfLayoutMode] = useState<PdfLayoutMode>('duplicate-page');
   // Word / Excel 輸出內容：bilingual = 原文＋譯文；translation-only = 只留譯文
   const [contentMode, setContentMode] = useState<ContentMode>('bilingual');
   // 翻完再校對：on = 翻好一批後再對照原文檢查一次，自動修正漏譯、數字、用詞（多花一些時間與 API 費用）
@@ -832,7 +830,7 @@ export default function App() {
                 (rep) => setUpdateReports(prev => [...prev, { ...rep, file: currentFile.name, free: freeUpdate }]));
               break;
             case 'pdf':
-              results = await processPdf(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pdfLayoutMode);
+              results = await processPdf(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode);
               break;
             case 'pptx':
               results = await processPptx(currentFile, selectedLanguages, industry, translateBatch, updateFileProgress, isCancelledRef, outputMode, pptxLayoutMode,
@@ -1232,7 +1230,7 @@ export default function App() {
                   {files.some(f => f.name.toLowerCase().endsWith('.pdf')) && (
                     <details className="note note--brass mb-3 !block">
                       <summary className="font-bold cursor-pointer">PDF 翻譯注意事項（點開看）</summary>
-                        <p className="mt-1">PDF 無法像 Word 一樣直接改寫內文，系統是擷取文字翻譯後另外產生版面。選「一頁原檔一頁翻譯」時，原稿頁會原樣保留（轉成圖片），後面插入一頁依原位置排版的譯文頁；選「對照條列」則是整份重排成原文／譯文清單。若為掃描檔或圖片 PDF，系統會自動啟用 OCR（光學字元辨識），辨識需要較長時間，且位置可能不精準。表格密集或特殊字體的檔案，仍建議先轉成 Word 或 Excel 再翻譯。</p>
+                        <p className="mt-1">PDF 無法像 Word 一樣直接改寫內文，系統是擷取文字翻譯後另外產生版面。原稿頁會原樣保留（轉成圖片），後面插入一頁依原位置排版的譯文頁。若為掃描檔或圖片 PDF，系統會自動啟用 OCR（光學字元辨識），辨識需要較長時間，且位置可能不精準。表格密集或特殊字體的檔案，仍建議先轉成 Word 或 Excel 再翻譯。</p>
                     </details>
                   )}
                   <div className="flex justify-between items-center px-1 mb-2">
@@ -1402,13 +1400,6 @@ export default function App() {
                   ]} />
               )}
 
-              {files.some(f => f.name.toLowerCase().endsWith('.pdf')) && (
-                <OptionRow n={files.some(f => f.name.toLowerCase().endsWith('.pptx')) ? '06' : '05'} compact label="PDF 版面" hint="只影響 PDF" value={pdfLayoutMode} onChange={v => setPdfLayoutMode(v as any)}
-                  options={[
-                    { value: 'duplicate-page', title: '一頁原檔一頁翻譯', desc: '原稿頁原樣保留，後面插入一頁譯文，譯文放在原文的相同位置。頁數會變兩倍。' },
-                    { value: 'compare', title: '對照條列', desc: '整份重排成「一行原文、一行譯文」的清單，不保留原始版面。適合只要看文字內容。' },
-                  ]} />
-              )}
 
               </div>
             {/* Progress & Status */}

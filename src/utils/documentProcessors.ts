@@ -2253,13 +2253,13 @@ export const processExcel = async (
 };
 
 // ─────────────────────────────────────────────────────────────
-// PDF 版面模式
-//   'compare'        = 整份重新排版成「原文 + 譯文」條列（沒有原頁畫面）
-//   'duplicate-page' = 一頁原檔、一頁翻譯：原稿頁原樣轉成圖片，
+// PDF 版面：一頁原檔、一頁翻譯
+//   'duplicate-page' = 原稿頁原樣轉成圖片，
 //                      後面插入一頁「原稿上直接換成譯文」的翻譯頁（表格線、圖片都保留）。
 //   怎麼切格子、接段落、算譯文範圍在 ./pdfLayout.ts
 // ─────────────────────────────────────────────────────────────
-export type PdfLayoutMode = 'compare' | 'duplicate-page';
+// （原本還有「對照條列」，2026-12-31 依使用者要求拿掉）
+export type PdfLayoutMode = 'duplicate-page';
 
 /** 語言在譯文頁上的名稱：用那個語言自己的寫法，外籍讀者才看得懂 */
 const NATIVE_LANGUAGE_NAMES: Record<string, string> = {
@@ -2268,7 +2268,7 @@ const NATIVE_LANGUAGE_NAMES: Record<string, string> = {
 export const nativeLanguageName = (lang: string) => NATIVE_LANGUAGE_NAMES[lang] ?? lang;
 
 export const PDF_LAYOUT = {
-  mode: 'compare' as PdfLayoutMode,
+  mode: 'duplicate-page' as PdfLayoutMode,
   pageImageScale: 2,        // 原稿頁轉圖的解析度倍率（越大越清楚、檔案越大）
   pageImageQuality: 0.82,   // 原稿頁 JPEG 品質
   textCanvasScale: 2,       // 譯文頁畫布倍率
@@ -2553,9 +2553,7 @@ export const processPdf = async (
       }
     }
 
-    const image = layoutMode === 'duplicate-page'
-      ? pageCanvas.toDataURL('image/jpeg', PDF_LAYOUT.pageImageQuality)
-      : undefined;
+    const image = pageCanvas.toDataURL('image/jpeg', PDF_LAYOUT.pageImageQuality);
     pageCanvas.width = 0;
     pageCanvas.height = 0;
     (page as any).cleanup?.();
@@ -2613,15 +2611,6 @@ export const processPdf = async (
   }
 
   updateProgress(70, 'generating');
-
-  const PAGE_MARGIN = 40;
-  const LINE_GAP = 4;
-  const BLOCK_GAP = 10;
-  const ORIG_FONT_SIZE = 9;
-  const TRANS_FONT_SIZE = 10;
-  const ORIG_LINE_HEIGHT = ORIG_FONT_SIZE * 1.55;
-  const TRANS_LINE_HEIGHT = TRANS_FONT_SIZE * 1.6;
-  const TEXT_SCALE = 2;
 
   const TRANS_COLORS = ['#1e3a8a', '#5b21b6', '#065f46', '#7c2d12'];
 
@@ -2957,152 +2946,51 @@ export const processPdf = async (
     return canvas;
   };
 
-  // ── 模式一：一頁原檔、一頁翻譯（好幾種語言就一頁原檔、每種語言各一頁） ─────────
-  if (layoutMode === 'duplicate-page') {
-    const docs: any[] = langGroups.map(() => null);
+  // ── 一頁原檔、一頁翻譯（好幾種語言就一頁原檔、每種語言各一頁） ─────────
+  const docs: any[] = langGroups.map(() => null);
 
-    for (let pi = 0; pi < pages.length; pi++) {
-      if (isCancelledRef.current) throw new Error('Cancelled');
+  for (let pi = 0; pi < pages.length; pi++) {
+    if (isCancelledRef.current) throw new Error('Cancelled');
 
-      const { pdfWidth: PW, pdfHeight: PH, image } = pages[pi];
-      const orient: 'landscape' | 'portrait' = PW > PH ? 'landscape' : 'portrait';
+    const { pdfWidth: PW, pdfHeight: PH, image } = pages[pi];
+    const orient: 'landscape' | 'portrait' = PW > PH ? 'landscape' : 'portrait';
 
-      let pageImage: HTMLImageElement | null = null;
-      if (image) {
-        try {
-          pageImage = await loadImage(image);
-        } catch {
-          pageImage = null;
-        }
+    let pageImage: HTMLImageElement | null = null;
+    if (image) {
+      try {
+        pageImage = await loadImage(image);
+      } catch {
+        pageImage = null;
       }
-
-      for (let g = 0; g < langGroups.length; g++) {
-        if (!docs[g]) {
-          docs[g] = new jsPDF({ orientation: orient, unit: 'pt', format: [PW, PH] });
-        } else {
-          docs[g].addPage([PW, PH], orient);
-        }
-        // 1) 原稿頁
-        if (image) docs[g].addImage(image, 'JPEG', 0, 0, PW, PH);
-
-        // 2) 譯文頁：選了好幾種語言時每種語言各一頁——好幾種語言塞進原本的格子裡，字會小到看不清楚
-        pageLangTag = langGroups[g].length > 1;
-        for (const lang of langGroups[g]) {
-          docs[g].addPage([PW, PH], orient);
-          const tCanvas = drawTranslatedPage(pi, [lang], pageImage);
-          docs[g].addImage(tCanvas.toDataURL('image/jpeg', PDF_LAYOUT.translatedPageQuality), 'JPEG', 0, 0, PW, PH);
-          tCanvas.width = 0;
-          tCanvas.height = 0;
-        }
-      }
-
-      pages[pi].image = undefined;   // 用完就放掉，大檔案比較不會吃光記憶體
-      updateProgress(70 + ((pi + 1) / pages.length) * 30);
     }
 
     for (let g = 0; g < langGroups.length; g++) {
-      const prefix = outputMode === 'separate' ? `${langGroups[g][0]}_` : 'translated_';
-      generatedFiles.push({ blob: docs[g].output('blob'), name: `${prefix}${file.name}` });
+      if (!docs[g]) {
+        docs[g] = new jsPDF({ orientation: orient, unit: 'pt', format: [PW, PH] });
+      } else {
+        docs[g].addPage([PW, PH], orient);
+      }
+      // 1) 原稿頁
+      if (image) docs[g].addImage(image, 'JPEG', 0, 0, PW, PH);
+
+      // 2) 譯文頁：選了好幾種語言時每種語言各一頁——好幾種語言塞進原本的格子裡，字會小到看不清楚
+      pageLangTag = langGroups[g].length > 1;
+      for (const lang of langGroups[g]) {
+        docs[g].addPage([PW, PH], orient);
+        const tCanvas = drawTranslatedPage(pi, [lang], pageImage);
+        docs[g].addImage(tCanvas.toDataURL('image/jpeg', PDF_LAYOUT.translatedPageQuality), 'JPEG', 0, 0, PW, PH);
+        tCanvas.width = 0;
+        tCanvas.height = 0;
+      }
     }
 
-    updateProgress(100, 'completed');
-    return generatedFiles;
+    pages[pi].image = undefined;   // 用完就放掉，大檔案比較不會吃光記憶體
+    updateProgress(70 + ((pi + 1) / pages.length) * 30);
   }
 
-  // ── 模式二：整份重排成原文／譯文對照條列 ──────
-  // 一段原文、下面接譯文；整段會自動換行，放不下就換頁。
-  for (const langs of langGroups) {
-    if (isCancelledRef.current) throw new Error('Cancelled');
-
-    const firstPage = pages[0];
-    const PW = firstPage.pdfWidth;
-    const PH = firstPage.pdfHeight;
-
-    const doc = new jsPDF({
-      orientation: PW > PH ? 'landscape' : 'portrait',
-      unit: 'pt',
-      format: [PW, PH],
-    });
-
-    const contentWidth = PW - PAGE_MARGIN * 2;
-    const pageBottom = PH - PAGE_MARGIN;
-
-    let isFirstPdfPage = true;
-    const makeCanvas = () => {
-      const tc = document.createElement('canvas');
-      tc.width = PW * TEXT_SCALE;
-      tc.height = PH * TEXT_SCALE;
-      const c = tc.getContext('2d')!;
-      c.scale(TEXT_SCALE, TEXT_SCALE);
-      c.fillStyle = '#ffffff';
-      c.fillRect(0, 0, PW, PH);
-      return { tc, ctx: c };
-    };
-    let { tc, ctx } = makeCanvas();
-    let curY = PAGE_MARGIN;
-    let pageHasContent = false;
-
-    const flush = () => {
-      if (!isFirstPdfPage) doc.addPage([PW, PH], PW > PH ? 'landscape' : 'portrait');
-      doc.addImage(tc.toDataURL('image/jpeg', PDF_LAYOUT.translatedPageQuality), 'JPEG', 0, 0, PW, PH);
-      isFirstPdfPage = false;
-      tc.width = 0;
-      tc.height = 0;
-    };
-    const measureWith = (font: (size: number) => string) => (text: string, size: number) => {
-      ctx.font = font(size);
-      return ctx.measureText(text).width;
-    };
-    const origFont = (size: number) => `${size}pt Arial, "Noto Sans TC", "Microsoft JhengHei", sans-serif`;
-
-    for (let gi = 0; gi < allLineTexts.length; gi++) {
-      const translations = translatedLines[gi] || {};
-      // 先算好這一段要幾行，整段放不下就換頁（太長的段落才允許跨頁）
-      const origLines = wrapText(allLineTexts[gi], contentWidth, ORIG_FONT_SIZE, measureWith(origFont));
-      const transParts = langs.map((lang, langIdx) => {
-        const label = langs.length > 1 ? `[${lang}] ` : '';
-        const text = (translations[lang] || '').trim();
-        return {
-          langIdx,
-          lines: text ? wrapText(label + text, contentWidth, TRANS_FONT_SIZE, measureWith(size => fontFor(size))) : [],
-        };
-      });
-      const rows: { text: string; font: string; color: string; h: number }[] = [
-        ...origLines.map(t => ({ text: t, font: origFont(ORIG_FONT_SIZE), color: '#444444', h: ORIG_LINE_HEIGHT })),
-        ...transParts.flatMap(part => part.lines.map((t, i) => ({
-          text: t,
-          font: fontFor(TRANS_FONT_SIZE),
-          color: TRANS_COLORS[part.langIdx % TRANS_COLORS.length],
-          h: TRANS_LINE_HEIGHT + (i === 0 ? LINE_GAP : 0),
-        }))),
-      ];
-      const total = rows.reduce((a, r) => a + r.h, 0);
-      if (pageHasContent && curY + total > pageBottom && total <= pageBottom - PAGE_MARGIN) {
-        flush();
-        ({ tc, ctx } = makeCanvas());
-        curY = PAGE_MARGIN;
-        pageHasContent = false;
-      }
-      for (const row of rows) {
-        if (curY + row.h > pageBottom && pageHasContent) {
-          flush();
-          ({ tc, ctx } = makeCanvas());
-          curY = PAGE_MARGIN;
-        }
-        ctx.font = row.font;
-        ctx.fillStyle = row.color;
-        ctx.fillText(row.text, PAGE_MARGIN, curY + row.h - 3);
-        curY += row.h;
-        pageHasContent = true;
-      }
-      curY += BLOCK_GAP;
-    }
-
-    flush();
-
-    const blob = doc.output('blob');
-    const prefix = outputMode === 'separate' ? `${langs[0]}_` : 'translated_';
-    generatedFiles.push({ blob, name: `${prefix}${file.name}` });
+  for (let g = 0; g < langGroups.length; g++) {
+    const prefix = outputMode === 'separate' ? `${langGroups[g][0]}_` : 'translated_';
+    generatedFiles.push({ blob: docs[g].output('blob'), name: `${prefix}${file.name}` });
   }
 
   updateProgress(100, 'completed');
