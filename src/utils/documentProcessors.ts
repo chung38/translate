@@ -10,7 +10,7 @@ import {
   type Box, type GridLines, type LayoutBlock, type RawTextItem, type Segment,
 } from './pdfLayout';
 import {
-  OCR_PASSES, OCR_RESIDUAL_PASS, overlapsLine, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
+  OCR_PASSES, OCR_RESIDUAL_PASS, OCR_BAND_PASS, missedTextBands, overlapsLine, cleanOcrGrid, freeTextBox, inkBounds, inpaintTexts, isBusyBackground, isUsableOcrText, ocrLineCandidates, pickOcrLines,
   type OcrCandidate, type OcrLine, type OcrPass,
 } from './pdfOcr';
 
@@ -2429,7 +2429,7 @@ export const processPdf = async (
       const candidates: OcrCandidate[] = [];
       let fallbackText = '';
       const worker = await getOcrWorker();
-      const recognize = async (img: HTMLCanvasElement, pass: OcrPass): Promise<OcrCandidate[]> => {
+      const recognize = async (img: HTMLCanvasElement, pass: OcrPass, origin = { x: 0, y: 0 }): Promise<OcrCandidate[]> => {
         // PSM 3 = 自動分析版面（文件）；11 = 稀疏文字（海報、圖卡上散落的字）
         await (worker as any).setParameters({
           tessedit_pageseg_mode: pass.psm,
@@ -2437,7 +2437,7 @@ export const processPdf = async (
         });
         const { data } = await worker.recognize(img as any, {}, { blocks: true, text: true });
         if (!fallbackText) fallbackText = data.text || '';
-        const toPt = (b: any) => ({ left: b.x0 / pass.scale, top: b.y0 / pass.scale, right: b.x1 / pass.scale, bottom: b.y1 / pass.scale });
+        const toPt = (b: any) => ({ left: origin.x + b.x0 / pass.scale, top: origin.y + b.y0 / pass.scale, right: origin.x + b.x1 / pass.scale, bottom: origin.y + b.y1 / pass.scale });
         const found: OcrCandidate[] = [];
         for (const block of (data as any).blocks || []) {
           for (const paragraph of block.paragraphs || []) {
@@ -2494,6 +2494,60 @@ export const processPdf = async (
         }
       } catch (residualErr) {
         console.warn(`Page ${pageNum}: 補認漏掉的字失敗，略過`, residualErr);
+      }
+
+      // 最後一道：直接看圖。認到的行正下方／正上方還有一條字、卻沒有任何一行蓋到
+      // （每一種辨識方式都漏掉的段落第二行），就把那一條切出來單獨再認一次。
+      // 辨識結果會因瀏覽器、裝置而有一點不同，這一道不靠整頁辨識，換了裝置也抓得到。
+      try {
+        const picks = pickOcrLines(candidates);
+        if (picks.length && !isCancelledRef.current) {
+          const mk = document.createElement('canvas');
+          mk.width = ocrSource.width;
+          mk.height = ocrSource.height;
+          const mc = mk.getContext('2d', { willReadFrequently: true })!;
+          mc.drawImage(ocrSource, 0, 0);
+          mc.fillStyle = '#ffffff';
+          for (const c of picks) {
+            const pad = (c.box.bottom - c.box.top) * 0.15;
+            mc.fillRect((c.box.left - pad) * ocrScale, (c.box.top - pad) * ocrScale,
+              (c.box.right - c.box.left + pad * 2) * ocrScale, (c.box.bottom - c.box.top + pad * 2) * ocrScale);
+          }
+          const bands = missedTextBands(mc.getImageData(0, 0, mk.width, mk.height).data, mk.width, mk.height,
+            picks.map(c => ({ left: c.box.left * ocrScale, top: c.box.top * ocrScale, right: c.box.right * ocrScale, bottom: c.box.bottom * ocrScale })));
+          for (const b of bands.slice(0, 12)) {
+            if (isCancelledRef.current) break;
+            const bh = b.bottom - b.top;
+            const pad = Math.round(bh * 0.4);
+            const sx = Math.max(0, b.left - pad), sy = Math.max(0, b.top - pad);
+            const sw = Math.min(mk.width, b.right + pad) - sx, sh = Math.min(mk.height, b.bottom + pad) - sy;
+            // 切出來的字縮放到約 24、30 像素高再認（中文字這個大小 Tesseract 認得最準），留信心高的那次
+            let best: OcrCandidate[] = [];
+            for (const target of OCR_BAND_PASS.textHeights) {
+              const k = Math.min(3, Math.max(0.3, target / bh));
+              const crop = document.createElement('canvas');
+              crop.width = Math.max(1, Math.round(sw * k));
+              crop.height = Math.max(1, Math.round(sh * k));
+              const cc = crop.getContext('2d')!;
+              (cc as any).imageSmoothingQuality = 'high';
+              cc.drawImage(mk, sx, sy, sw, sh, 0, 0, crop.width, crop.height);
+              try {
+                const got = (await recognize(crop, { scale: ocrScale * k, psm: OCR_BAND_PASS.psm, channel: 'rgb' }, { x: sx / ocrScale, y: sy / ocrScale }))
+                  .filter(g => g.confidence >= OCR_BAND_PASS.minConfidence && !picks.some(k2 => overlapsLine(k2, g)));
+                const top = (a: OcrCandidate[]) => Math.max(-1, ...a.map(g => g.confidence));
+                if (top(got) > top(best)) best = got;
+              } finally {
+                crop.width = 0;
+                crop.height = 0;
+              }
+            }
+            candidates.push(...best);
+          }
+          mk.width = 0;
+          mk.height = 0;
+        }
+      } catch (bandErr) {
+        console.warn(`Page ${pageNum}: 檢查漏掉的行失敗，略過`, bandErr);
       }
       if (ocrSource !== canvas) { ocrSource.width = 0; ocrSource.height = 0; }
       canvas.width = 0;

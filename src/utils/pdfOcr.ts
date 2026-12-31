@@ -23,7 +23,7 @@ export interface OcrPass {
   /** 相對於 PDF pt 的解析度倍率 */
   scale: number;
   /** Tesseract 版面模式：3 = 自動分析版面（文件），11 = 稀疏文字（海報、圖卡） */
-  psm: '3' | '11';
+  psm: '3' | '7' | '11';
   /** 'green' = 只用綠色通道（紅字、橘字會變成深色，比較好認） */
   channel: 'rgb' | 'green';
 }
@@ -255,6 +255,83 @@ export function pickOcrLines(candidates: OcrCandidate[]): OcrCandidate[] {
     k.box.right = Math.max(k.box.right, c.box.right);
   }
   return kept.sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left);
+}
+
+/** 單獨再認一條漏掉的字：Tesseract「單行」模式 */
+export const OCR_BAND_PASS = { psm: '7' as const, minConfidence: 60, textHeights: [24, 30] };
+
+/**
+ * 找「認到的行旁邊還有字、卻沒有任何一行蓋到」的地方（像素座標）。
+ * 段落第二行常常整行被每一種辨識方式漏掉（例：第 3 點的「遭受處罰」），
+ * 譯文頁上就留著沒翻、也沒擦掉的中文。這裡直接看圖：每一行的正下方（和正上方）
+ * 同一個左右範圍內，如果有一條高度跟字差不多的深色筆畫，就是漏掉的那一行。
+ * rgba 是已經把認到的行塗白的圖。
+ */
+export function missedTextBands(rgba: Pixels, W: number, H: number, lines: Box[]): Box[] {
+  const found: Box[] = [];
+  const covered = (b: Box) => lines.some(l => overlapArea(l, b) > area(b) * 0.3)
+    || found.some(f => overlapArea(f, b) > Math.min(area(f), area(b)) * 0.3);
+  for (const l of lines) {
+    const lh = l.bottom - l.top;
+    if (lh < 8) continue;
+    for (const dir of [1, -1] as const) {
+      const x0 = Math.max(0, Math.floor(l.left - lh * 0.2));
+      const x1 = Math.min(W - 1, Math.ceil(l.right));
+      const y0 = Math.max(0, Math.floor(dir > 0 ? l.bottom + lh * 0.1 : l.top - lh * 2));
+      const y1 = Math.min(H - 1, Math.ceil(dir > 0 ? l.bottom + lh * 2 : l.top - lh * 0.1));
+      if (x1 - x0 < lh * 2 || y1 - y0 < lh * 0.8) continue;
+      // 這一帶的底色：各通道中位數
+      const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+      const step = Math.max(1, Math.floor(Math.sqrt(((x1 - x0) * (y1 - y0)) / 3000)));
+      for (let y = y0; y <= y1; y += step) for (let x = x0; x <= x1; x += step) {
+        const i = (y * W + x) * 4;
+        rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+      }
+      const med = (a: number[]) => a.sort((p, q) => p - q)[Math.floor(a.length / 2)];
+      const bg = [med(rs), med(gs), med(bs)];
+      const bgLuma = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+      const isInk = (i: number) => {
+        const d = Math.max(Math.abs(rgba[i] - bg[0]), Math.abs(rgba[i + 1] - bg[1]), Math.abs(rgba[i + 2] - bg[2]));
+        const luma = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+        return d > OCR_RULES.inkThreshold + 20 && Math.abs(luma - bgLuma) > 70;
+      };
+      // 一列一列數有幾個筆畫像素，連續有字的列就是一條字
+      const minRowInk = Math.max(3, Math.round(lh * 0.15));
+      const rowInk: number[] = [];
+      for (let y = y0; y <= y1; y++) {
+        let n = 0;
+        for (let x = x0; x <= x1; x++) if (isInk((y * W + x) * 4)) n++;
+        rowInk.push(n);
+      }
+      let y = 0;
+      while (y < rowInk.length) {
+        if (rowInk[y] < minRowInk) { y++; continue; }
+        let e = y;
+        while (e + 1 < rowInk.length && rowInk[e + 1] >= minRowInk) e++;
+        const top = y0 + y, bottom = y0 + e + 1, h = bottom - top;
+        y = e + 1;
+        // 高度要像一行字：太扁是底線、太高是插圖
+        if (h < lh * 0.45 || h > lh * 1.8) continue;
+        // 碰到這一帶的上下邊緣：可能只截到圖形的一部分
+        if (top <= y0 + 1 || bottom >= y1) continue;
+        let left = Infinity, right = -Infinity, ink = 0, cols = 0;
+        for (let x = x0; x <= x1; x++) {
+          let has = false;
+          for (let yy = top; yy < bottom; yy++) if (isInk((yy * W + x) * 4)) { has = true; ink++; }
+          if (has) { cols++; left = Math.min(left, x); right = Math.max(right, x + 1); }
+        }
+        const w = right - left;
+        if (!(w >= h * 1.5)) continue;
+        // 字的筆畫：有字的直行要夠多（不是一兩條線）、框裡不能整塊都是色塊
+        const density = ink / (w * h);
+        if (cols < w * 0.3 || density < 0.08 || density > 0.6) continue;
+        const band = { left, top, right, bottom };
+        if (covered(band)) continue;
+        found.push(band);
+      }
+    }
+  }
+  return found;
 }
 
 // ── 用頁面圖片量出真正的字框 ────────────────────────────────
@@ -506,12 +583,49 @@ export function inpaintTexts(
     const gap = Math.max(2, Math.round(h * 0.12));
     const edge = Math.max(3, Math.round(h * 0.15));
     const reach = Math.max(8, h);
-    // 每一直行往上（往下）找沒有被別段字佔住的幾列，取中位數
+    // 這行字左右兩側（同一高度）的底色：上下取到的顏色要跟它差不多才算數。
+    // 標題正下方常有一條底線、段落最後一行下面就是色塊的邊，只看上下會取到那些顏色，
+    // 擦掉的地方就變成一塊比旁邊深（或發白）的糊塊
+    const sideMed = (xa: number, xb: number): number[] | null => {
+      const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+      for (let y = y0; y <= y1; y += Math.max(1, Math.floor(h / 12))) {
+        for (let x = Math.max(0, xa); x <= Math.min(W - 1, xb); x++) {
+          if (covered(x, y, box)) continue;
+          const i = (y * W + x) * 4;
+          rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
+        }
+      }
+      return rs.length >= 6 ? [med(rs), med(gs), med(bs)] : null;
+    };
+    const dist = (p: number[], q: number[]) => Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1]), Math.abs(p[2] - q[2]));
+    // 離字遠一點再取：大標題的白色外框會超出字框
+    const off = Math.max(gap, Math.round(h * 0.35));
+    const leftSide = sideMed(x0 - off - edge, x0 - off), rightSide = sideMed(x1 + off, x1 + off + edge);
+    // 上下緊鄰幾列的顏色（還沒挑過）：用來確認左右取到的真的是底色，不是插圖、樹叢
+    const aroundPx: number[][] = [];
+    for (let x = x0; x <= x1; x += Math.max(1, Math.floor(w / 60))) {
+      for (const [from, dir] of [[y0 - 1, -1], [y1 + 1, 1]] as const) {
+        for (let y = from + dir * gap, k = 0; k < edge && y >= 0 && y < H; y += dir, k++) {
+          if (covered(x, y, box)) continue;
+          const i = (y * W + x) * 4;
+          aroundPx.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+        }
+      }
+    }
+    const support = (c: number[]) => aroundPx.length ? aroundPx.filter(p => dist(p, c) <= 40).length / aroundPx.length : 0;
+    let expected: number[] | null = null;
+    for (const c of [leftSide, rightSide]) {
+      if (c && support(c) >= 0.25 && (!expected || support(c) > support(expected))) expected = c;
+    }
+    const near = (r: number, g: number, b: number) =>
+      !expected || Math.max(Math.abs(r - expected[0]), Math.abs(g - expected[1]), Math.abs(b - expected[2])) <= 40;
+    // 每一直行往上（往下）找沒有被別段字佔住、顏色像底色的幾列，取中位數
     const sampleSide = (x: number, from: number, dir: 1 | -1): number[] | null => {
       const rs: number[] = [], gs: number[] = [], bs: number[] = [];
       for (let y = from + dir * gap, k = 0; k < reach && y >= 0 && y < H && rs.length < edge; y += dir, k++) {
         if (covered(x, y, box)) continue;
         const i = (y * W + x) * 4;
+        if (!near(rgba[i], rgba[i + 1], rgba[i + 2])) continue;
         rs.push(rgba[i]); gs.push(rgba[i + 1]); bs.push(rgba[i + 2]);
       }
       return rs.length ? [med(rs), med(gs), med(bs)] : null;
@@ -521,7 +635,7 @@ export function inpaintTexts(
       topRaw.push(sampleSide(x, y0 - 1, -1));
       botRaw.push(sampleSide(x, y1 + 1, 1));
     }
-    const fallback = [...topRaw, ...botRaw].find(Boolean) || [255, 255, 255];
+    const fallback = [...topRaw, ...botRaw].find(Boolean) || expected || [255, 255, 255];
     const fill = (arr: (number[] | null)[], other: (number[] | null)[]) =>
       arr.map((c, k) => c || other[k] || fallback);
     const topFilled = fill(topRaw, botRaw), botFilled = fill(botRaw, topRaw);

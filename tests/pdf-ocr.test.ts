@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import {
+  missedTextBands,
   isUsableOcrText, ocrLineCandidates, pickOcrLines, inkBounds, freeTextBox, cleanOcrGrid, inpaintTexts, isBusyBackground, overlapsLine,
   type OcrLine, type OcrCandidate,
 } from '../src/utils/pdfOcr';
@@ -284,6 +285,23 @@ describe('inpaintTexts（擦掉原文、背景圖案留著）', () => {
     expect(at(px, w, 40, 30)[0]).toBeGreaterThan(120);
     expect(at(px, w, 40, 44)[0]).toBeGreaterThan(120);
   });
+
+  it('標題正下方有一條深色底線：擦掉的地方不會被染成底線的顏色', () => {
+    // 淺綠底、深色字、字下面緊貼一條深綠底線
+    const w = 160, h = 70;
+    const px = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) { px[i * 4] = 210; px[i * 4 + 1] = 230; px[i * 4 + 2] = 180; px[i * 4 + 3] = 255; }
+    const fill = (x0: number, y0: number, x1: number, y1: number, c: number[]) => {
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * w + x) * 4; px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2]; }
+    };
+    for (let k = 0; k < 6; k++) fill(30 + k * 16, 20, 40 + k * 16, 38, [20, 20, 20]);
+    fill(20, 42, 140, 50, [60, 140, 50]);
+    inpaintTexts(px, w, h, [{ left: 26, top: 16, right: 130, bottom: 40 }]);
+    for (const y of [24, 30, 36]) {
+      const c = at(px, w, 70, y);
+      expect(Math.max(Math.abs(c[0] - 210), Math.abs(c[1] - 230), Math.abs(c[2] - 180))).toBeLessThan(30);
+    }
+  });
 });
 
 describe('isBusyBackground', () => {
@@ -302,5 +320,46 @@ describe('overlapsLine（補認時塗白邊緣的殘字不要）', () => {
     const kept: OcrCandidate = { text: '車輛已移轉', confidence: 90, box: box(119, 449, 273, 479) };
     expect(overlapsLine(kept, { text: '車輛', confidence: 70, box: box(105, 449, 140, 479) })).toBe(true);
     expect(overlapsLine(kept, { text: '遭受處罰', confidence: 88, box: box(100, 679, 181, 697) })).toBe(false);
+  });
+});
+
+describe('missedTextBands', () => {
+  // 白底圖：畫幾塊深色方塊當「字」
+  const W = 300, H = 140;
+  const blank = () => { const a = new Uint8ClampedArray(W * H * 4).fill(255); return a; };
+  const rect = (a: Uint8ClampedArray, x0: number, y0: number, x1: number, y1: number, v = 20) => {
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * W + x) * 4; a[i] = a[i + 1] = a[i + 2] = v; }
+  };
+  // 一行字：一個個字（中間有空隙，字裡有空白）
+  const chars = (a: Uint8ClampedArray, x0: number, y0: number, n: number, size = 20) => {
+    for (let k = 0; k < n; k++) {
+      const x = x0 + k * (size + 4);
+      rect(a, x, y0, x + size, y0 + 4); rect(a, x, y0 + 8, x + size, y0 + 11); rect(a, x + 8, y0, x + 11, y0 + size);
+    }
+  };
+  const line1 = { left: 20, top: 30, right: 260, bottom: 50 };
+
+  it('認到的行正下方還有一行沒被蓋到 → 找出那一行', () => {
+    const a = blank();
+    // 第一行已經塗白（認到了），第二行「遭受處罰」沒認到
+    chars(a, 20, 58, 4);
+    const bands = missedTextBands(a, W, H, [line1]);
+    expect(bands).toHaveLength(1);
+    expect(bands[0].top).toBeGreaterThanOrEqual(56);
+    expect(bands[0].bottom).toBeLessThanOrEqual(80);
+    expect(bands[0].left).toBeLessThanOrEqual(22);
+  });
+
+  it('底線、整塊色塊不算漏掉的字', () => {
+    const a = blank();
+    rect(a, 20, 54, 260, 57);     // 標題底線（太扁）
+    rect(a, 20, 62, 120, 80);     // 實心色塊（太滿）
+    expect(missedTextBands(a, W, H, [line1])).toEqual([]);
+  });
+
+  it('下面那行已經認到（有框）就不再找', () => {
+    const a = blank();
+    chars(a, 20, 58, 4);
+    expect(missedTextBands(a, W, H, [line1, { left: 20, top: 58, right: 114, bottom: 78 }])).toEqual([]);
   });
 });
